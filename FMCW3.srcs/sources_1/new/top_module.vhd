@@ -52,9 +52,9 @@ entity top_module is
         --ext2            : out std_logic;
 
         -- GPS (J2 header)
-        gps_rx          : in std_logic;    -- J2-11 (PIN1), GPS TX
-        gps_pps         : in std_logic;    -- J2-10 (PIN2), GPS PPS
-        gps_tx          : out std_logic;   -- J2-12 (PIN4), GPS RX
+        gps_rx          : in std_logic;    -- PIN11 (J2-3), GPS TX
+        gps_pps         : in std_logic;    -- PIN10 (J2-5), GPS PPS
+        gps_tx          : out std_logic;   -- PIN12 (J2-1), GPS RX
 
         -- SD Card
         SD_DATA         : inout std_logic_vector(3 downto 0);
@@ -223,6 +223,37 @@ architecture Behavioral of top_module is
     );  
     end component;
 
+    component sd_card is
+    generic (
+        DIV_ID   : integer := 250;
+        DIV_TX   : integer := 4;
+        WAIT_PWR : integer := 100_000
+    );
+    port (
+        clk       : in    std_logic;
+        reset_n   : in    std_logic;
+        sd_clk    : out   std_logic;
+        sd_cmd    : inout std_logic;
+        sd_dat    : inout std_logic_vector(3 downto 0);
+        init_done : out   std_logic;
+        init_err  : out   std_logic;
+        err_step  : out   std_logic_vector(3 downto 0);
+        rca       : out   std_logic_vector(15 downto 0);
+        dbg_state : out   std_logic_vector(3 downto 0)
+    );
+    end component;
+
+    -- SD-1 hata ayiklama: control.vhd'deki ila_3 IP'sinin ikinci kopyasi
+    component ila_3
+    port (
+        clk    : in std_logic;
+        probe0 : in std_logic_vector(31 downto 0);
+        probe1 : in std_logic_vector(0 downto 0);
+        probe2 : in std_logic_vector(0 downto 0);
+        probe3 : in std_logic_vector(0 downto 0)
+    );
+    end component;
+
     component gps_cfg is
     generic (
         CLK_HZ   : integer := 40_000_000;
@@ -354,6 +385,19 @@ architecture Behavioral of top_module is
     signal s_sens_word                  : std_logic_vector(31 downto 0);
     signal s_sens_done                  : std_logic := '0';
     signal s_gps_cfg_done               : std_logic := '0';
+
+    -- SD kart (SD-1: baslatma)
+    signal s_sd_init_done : std_logic;
+    signal s_sd_init_err  : std_logic;
+    signal s_sd_err_step  : std_logic_vector(3 downto 0);
+    signal s_sd_rca       : std_logic_vector(15 downto 0);
+    signal s_sd_state     : std_logic_vector(3 downto 0);
+    signal s_sd_cd        : std_logic;
+    -- ILA probe'lari
+    signal s_sd_p0        : std_logic_vector(31 downto 0);
+    signal s_sd_p1        : std_logic_vector(0 downto 0);
+    signal s_sd_p2        : std_logic_vector(0 downto 0);
+    signal s_sd_p3        : std_logic_vector(0 downto 0);
     signal s_ramp_done                  : std_logic := '0';
     signal s_ramp_configured            : std_logic := '0';
     
@@ -736,6 +780,39 @@ begin
     );
 
     -- GPS: acilista UBX ayar paketi (NAV-PVT 10 Hz, PPS 1 Hz)
+    -- SD kart: acilista baslat (SD-1). 100 MHz saatle calisir.
+    sd_i : component sd_card
+    port map (
+        clk       => clk_100mhz,
+        reset_n   => reset_n,
+        sd_clk    => SD_CLK,
+        sd_cmd    => SD_CMD,
+        sd_dat    => SD_DATA,
+        init_done => s_sd_init_done,
+        init_err  => s_sd_init_err,
+        err_step  => s_sd_err_step,
+        rca       => s_sd_rca,
+        dbg_state => s_sd_state
+    );
+    -- kart takili mi (kutbunu ILA'da gorecegiz)
+    s_sd_cd <= SD_CARD_DETECT;
+
+    -- ILA: probe0 = rca(31:16) | adim(15:12) | hata(11:8) | 0 | kart_takili(0)
+    s_sd_p0   <= s_sd_rca & s_sd_state & s_sd_err_step
+                 & "0000000" & s_sd_cd;
+    s_sd_p1(0) <= s_sd_init_done;
+    s_sd_p2(0) <= s_sd_init_err;
+    s_sd_p3(0) <= SD_CMD;
+
+    sd_ila_i : ila_3
+    port map (
+        clk    => clk_100mhz,
+        probe0 => s_sd_p0,
+        probe1 => s_sd_p1,
+        probe2 => s_sd_p2,
+        probe3 => s_sd_p3
+    );
+
     gps_cfg_i : component gps_cfg
     generic map (
         CLK_HZ   => 40_000_000,
