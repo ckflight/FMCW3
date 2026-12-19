@@ -33,7 +33,12 @@ entity control is
 
         microblaze_ramp_configured  : in std_logic;
         microblaze_sampling_done    : in std_logic;
-        ramp_done                   : out std_logic
+        ramp_done                   : out std_logic;
+
+        timebase                    : in std_logic_vector(63 downto 0);
+
+        -- PC 'S' komutu: 1 saatlik darbe, config_done'i sifirlar
+        stop_req                    : out std_logic
     );
 end control;
 
@@ -82,6 +87,7 @@ architecture Behavioral of control is
         CTRL_IGNORE_FIRST_RAMP,
         CTRL_WRITE_HEADER,
         CTRL_RAMP,
+        CTRL_WRITE_TRAILER,
         CTRL_GAP_WAIT,
         CTRL_WAIT_SOFT_RESET
     );
@@ -113,10 +119,18 @@ architecture Behavioral of control is
     signal s_tx_word            : std_logic_vector(31 downto 0) := (others => '0');
     signal byte_sel             : integer range 0 to 3 := 0; -- select each byte of 32 bit 2 ch adc data
 
+    -- Chirp zaman damgasi: ramp basladigi anda timebase kopyalanir,
+    -- ramp bitince trailer olarak FIFO'ya yazilir.
+    signal s_chirp_time         : std_logic_vector(63 downto 0) := (others => '0');
+    signal trailer_idx          : integer range 0 to 2 := 0;
+
     signal s_fifo_overflow_flag : std_logic := '0';
     signal s_usb_overflow_flag  : std_logic := '0';
     
     signal s_usb_rx_rd_en       : std_logic := '0';
+
+    -- 'C' geldikten sonra '1': veri akisi suruyor
+    signal s_streaming          : std_logic := '0';
     
     signal s_adc_oe             : std_logic_vector(1 downto 0) := "00"; -- enable a data line, b is data line is not used in mux mode
     signal s_adc_shdn           : std_logic_vector(1 downto 0) := "00";
@@ -169,7 +183,8 @@ begin
         empty    => s_adc_fifo_rd_empty
     );
 
-    reset <= not reset_n;
+    -- soft reset FIFO'yu da temizler (eski chirp'ler yeni oturuma kalmasin)
+    reset <= not reset_n or not soft_reset_n;
     
     usb_rx_rd_en <= s_usb_rx_rd_en;    
 
@@ -281,9 +296,10 @@ begin
                         s_fifo_overflow_flag <= '1';
                     end if;
                 
-                    -- ramp is finished, gap started
+                    -- ramp is finished, gap started: write trailer
                     if muxout = '1' then                
-                        control_state <= CTRL_GAP_WAIT;
+                        control_state <= CTRL_WRITE_TRAILER;
+                        trailer_idx   <= 0;
                         adc_test_counter_a := (others => '0');-- channel a
                         adc_test_counter_b := (others => '0');-- channel b                       
                 
@@ -305,6 +321,28 @@ begin
                         end if;                
                     end if;
 
+                -- Trailer: C9C9C9C9, zaman (ust 32), zaman (alt 32).
+                -- Gap icinde yazilir, ramp orneklerine dokunmaz.
+                when CTRL_WRITE_TRAILER =>
+
+                    if s_adc_fifo_wr_full = '0' then
+                        case trailer_idx is
+                            when 0 =>
+                                s_adc_fifo_din <= x"C9C9C9C9";
+                            when 1 =>
+                                s_adc_fifo_din <= s_chirp_time(63 downto 32);
+                            when others =>
+                                s_adc_fifo_din <= s_chirp_time(31 downto 0);
+                        end case;
+                        s_adc_fifo_wr_en <= '1';
+
+                        if trailer_idx = 2 then
+                            control_state <= CTRL_GAP_WAIT;
+                        else
+                            trailer_idx <= trailer_idx + 1;
+                        end if;
+                    end if;
+
                 when CTRL_GAP_WAIT =>
 
                     --adc_oe   <= "11";
@@ -322,6 +360,8 @@ begin
                         control_state <= CTRL_WAIT_SOFT_RESET;
 
                     elsif microblaze_ramp_configured = '1' and config_done = '1' and muxout = '0' then
+                        -- ramp basladi: zamani yakala
+                        s_chirp_time  <= timebase;
                         control_state <= CTRL_WRITE_HEADER;
                     end if;
 
@@ -368,12 +408,15 @@ begin
             
 
             s_usb_overflow_flag <= '0';
+            s_streaming         <= '0';
+            stop_req            <= '0';
 
         elsif rising_edge(clk) then
 
             s_adc_fifo_rd_en <= '0';
             usb_tx_wr_en     <= '0';
             s_usb_rx_rd_en     <= '0';
+            stop_req         <= '0';
 
             if usb_tx_wr_ovf = '1' then
                 s_usb_overflow_flag <= '1';
@@ -400,7 +443,16 @@ begin
                 -- assumes usb_rx_rd_data is valid one clock after usb_rx_rd_en
                 when TX_CHECK_CMD =>
 
+                    -- 'C': akisi baslat. 'S': dur istegi (akis bitene
+                    -- kadar kalan veri gonderilmeye devam eder).
+                    -- Akis surerken diger byte'lar yok sayilir.
                     if usb_rx_rd_data = x"43" then   -- ASCII 'C'
+                        s_streaming <= '1';
+                        tx_state    <= TX_READ_ADC_FIFO;
+                    elsif s_streaming = '1' then
+                        if usb_rx_rd_data = x"53" then  -- ASCII 'S'
+                            stop_req <= '1';
+                        end if;
                         tx_state <= TX_READ_ADC_FIFO;
                     else
                         tx_state <= TX_IDLE;
@@ -409,7 +461,12 @@ begin
                 
                 when TX_READ_ADC_FIFO =>
 
-                    if s_adc_fifo_rd_empty = '0' then
+                    -- kelime arasinda PC'den komut var mi ('S')
+                    if usb_rx_rd_empty = '0' then
+                        s_usb_rx_rd_en <= '1';
+                        tx_state       <= TX_WAIT_CMD1;
+
+                    elsif s_adc_fifo_rd_empty = '0' then
                         s_adc_fifo_rd_en <= '1';
                         tx_state         <= TX_WAIT_FIFO_DATA;
                     else

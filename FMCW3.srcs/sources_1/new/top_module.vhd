@@ -203,8 +203,12 @@ architecture Behavioral of top_module is
         
         microblaze_ramp_configured  : in std_logic; -- microblaze sends this signal that ramp is configured radar can start op
         microblaze_sampling_done    : in std_logic; -- microblaze will calculate total sampling time and tell control module to stop sampling
-        ramp_done                   : out std_logic -- debugging signal
+        ramp_done                   : out std_logic; -- debugging signal
 
+        -- 40 MHz serbest sayac (zaman damgasi icin)
+        timebase                    : in std_logic_vector(63 downto 0);
+
+        stop_req                    : out std_logic
     );  
     end component;
 
@@ -293,6 +297,11 @@ architecture Behavioral of top_module is
 
     signal s_microblaze_done            : std_logic := '0';
     signal s_soft_reset_n               : std_logic := '1';
+    -- PC 'S' komutu: config modulunu sifirlar, sonraki paket MicroBlaze'e gider
+    signal s_stop_req                   : std_logic := '0';
+    signal s_config_reset_n             : std_logic := '1';
+    -- PA kapali (test): gpio bit 10
+    signal s_pa_off                     : std_logic := '0';
     signal s_ramp_done                  : std_logic := '0';
     signal s_ramp_configured            : std_logic := '0';
     
@@ -314,6 +323,9 @@ architecture Behavioral of top_module is
 --    signal s_ila2_probe5                : std_logic_vector(0 downto 0) := (others => '0');
 --    signal s_ila2_probe6                : std_logic_vector(0 downto 0) := (others => '0');
 --    signal s_ila2_probe7                : std_logic_vector(0 downto 0) := (others => '0');
+
+    -- 40 MHz serbest sayac: 25 ns adim, sadece reset_n ile sifirlanir
+    signal s_timebase                   : unsigned(63 downto 0) := (others => '0');
 
     signal muxout_sync                  : std_logic := '0';
     signal muxout_sync_d                : std_logic := '0';
@@ -398,7 +410,7 @@ begin
     --ext2(1) <= s_adf_le;
     --ext2(2) <= s_adf_clk;
     
-    pa_en                       <= s_pa_en;
+    pa_en                       <= s_pa_en and not s_pa_off;
                 
     adf_txdata                  <= '0'; -- not used. this is for data modulation
         
@@ -419,6 +431,9 @@ begin
     s_control_send_data_type    <= s_gpio_rtl_0_tri_o(7); -- microblaze 16 bit gpio's bit 7 is for send data type (adc or test data)
     s_control_pa_mode           <= s_gpio_rtl_0_tri_o(8); -- microblaze 16 bit gpio's bit 8 is for pa control
     s_test_mux                  <= s_gpio_rtl_0_tri_o(9); -- microblaze 16 bit gpio's bit 9 is test mux generate
+    s_pa_off                    <= s_gpio_rtl_0_tri_o(10); -- 1: PA hic acilmaz (test)
+
+    s_config_reset_n            <= s_soft_reset_n and not s_stop_req;
     
     -- ILA probe assignments for FTDI RX/config debug
 --    s_ila0_probe0       <= s_config_usb_rx_rd_data;
@@ -456,6 +471,19 @@ begin
         resetn   => reset_n,
         clk_in1  => sysclk
     );
+
+    -- Zaman tabani. Soft reset ile sifirlanmaz; boylece kayitlar
+    -- arasinda (ve ileride PPS ile) zaman surekli kalir.
+    process(clk_40mhz)
+    begin
+        if rising_edge(clk_40mhz) then
+            if reset_n = '0' then
+                s_timebase <= (others => '0');
+            else
+                s_timebase <= s_timebase + 1;
+            end if;
+        end if;
+    end process;
            
     process(clk_40mhz)
     begin
@@ -586,7 +614,7 @@ begin
         clk_100mhz       => clk_100mhz,     -- axi bus is driven with this clock since microblaze uses this clock
         
         reset_n          => reset_n,        -- top-level reset signal
-        soft_reset_n     => s_soft_reset_n,
+        soft_reset_n     => s_config_reset_n, -- soft reset veya PC 'S' komutu
         
         usb_rx_empty     => s_config_usb_rx_rd_empty,
         usb_rx_readdata  => s_config_usb_rx_rd_data,
@@ -642,7 +670,11 @@ begin
 
         microblaze_ramp_configured  => s_ramp_configured,
         microblaze_sampling_done    => s_microblaze_done,
-        ramp_done                   => s_ramp_done
+        ramp_done                   => s_ramp_done,
+
+        timebase                    => std_logic_vector(s_timebase),
+
+        stop_req                    => s_stop_req
     );
 
 --    ila_0_i : ila_0

@@ -194,6 +194,7 @@ int main(void){
                 GPIO_SetPin(SEND_DATA_TYPE);    // default adc data
                 GPIO_SetPin(PA_MODE);           // default on off
                 GPIO_ClearPin(TEST_MUX);        // default adf4158
+                GPIO_ClearPin(PA_OFF);          // default PA acik
                 
                 // These 2 gpios are directly connected to the fpga's io which is controlling ce and le pins of adf4158.
                 // Make sure CE low, LE high
@@ -245,6 +246,18 @@ int main(void){
                 config_parameters.sweep_delay             = get_u16_be(buffer, 4);
                 config_parameters.record_time             = (uint8_t)buffer[6];
                 time_counter = (uint64_t)config_parameters.record_time * TICKS_PER_SEC;
+
+                // 0 = dur: ramp baslatma, VHDL'i sifirla, yeni paket bekle
+                if (config_parameters.record_time == 0) {
+                    xil_printf("STOP PACKET\r\n");
+                    state = FINISH_SAMPLING;
+                    break;
+                }
+
+                // 255 = sinirsiz (PC durdurana kadar)
+                if (config_parameters.record_time == 255) {
+                    time_counter = UINT64_MAX;
+                }
                 
                 config_parameters.sampling_frequency      = get_u16_be(buffer, 7);   // kHz
                 config_parameters.number_of_samples       = get_u16_be(buffer, 9);
@@ -269,6 +282,14 @@ int main(void){
                 }
                 else {
                     GPIO_ClearPin(PA_MODE); // on during ramp
+                }
+
+                // 2 = PA kapali (test): PA hic acilmaz
+                if(config_parameters.pa_mode == 2){
+                    GPIO_SetPin(PA_OFF);
+                }
+                else {
+                    GPIO_ClearPin(PA_OFF);
                 }
 
                 config_parameters.fir_enable              = (uint8_t)buffer[20];
@@ -327,6 +348,15 @@ int main(void){
                 break;
 
             case CHECK_TIME:
+
+                // PC yeni paket gonderdi ('S' + paket): ramp'i durdur ve
+                // paketi oku. Soft reset yok; config_done ve PC'nin 'C'
+                // komutu korunur, yeni ayarla kesintisiz devam edilir.
+                if (XLlFifo_iRxOccupancy(&Fifo) > 0) {
+                    GPIO_ClearPin(RAMP_CONFIGURED);
+                    state = READ_FIFO;
+                    break;
+                }
 
                 current_time = read_timer64_ticks() - start_time;
 

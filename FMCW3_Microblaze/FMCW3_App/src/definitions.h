@@ -17,6 +17,7 @@
 #define SEND_DATA_TYPE      7   // GPIO[7] -> Send test data from 0 to number of samples in chirp (500 for 250microsec ramp etc.)
 #define PA_MODE             8   // GPIO[8] -> PA on off control type
 #define TEST_MUX            9   // GPIO[9] -> Test mux generation
+#define PA_OFF              10  // GPIO[10] -> PA hic acilmaz (test modu)
 
 #endif // DEFINITIONS_H
 

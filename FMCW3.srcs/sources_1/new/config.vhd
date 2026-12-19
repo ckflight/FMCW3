@@ -136,8 +136,14 @@ begin
 
                 when st_trig_write =>
                     
+                    -- paketin ilk byte'i '=' degilse at (araya kacan
+                    -- 'S' gibi byte'lar MicroBlaze'i kaydirmasin)
+                    if byte_counter = 0 and usb_rx_readdata /= x"3D" then
+                        s_wr_en   <= '0';
+                        config_st <= st_idle;
+
                     -- prepare data and trigger fifo write
-                    if s_fifo_full = '0' then
+                    elsif s_fifo_full = '0' then
                         s_wr_en <= '1';
                         s_din <= usb_rx_readdata; 
                         config_st <= st_store;
