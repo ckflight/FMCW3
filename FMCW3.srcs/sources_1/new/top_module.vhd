@@ -219,7 +219,9 @@ architecture Behavioral of top_module is
         sens_len                    : in  std_logic_vector(3 downto 0);
         sens_addr                   : out std_logic_vector(2 downto 0);
         sens_word                   : in  std_logic_vector(31 downto 0);
-        sens_done                   : out std_logic
+        sens_done                   : out std_logic;
+        sd_word                     : out std_logic_vector(31 downto 0);
+        sd_wen                      : out std_logic
     );  
     end component;
 
@@ -228,12 +230,16 @@ architecture Behavioral of top_module is
         DIV_ID      : integer := 250;
         DIV_TX      : integer := 4;
         WAIT_PWR    : integer := 25_000_000;
-        TEST_SECTOR : integer := 100
+        REC_SECTOR  : integer := 2048;
+        IDLE_END    : integer := 50_000_000
     );
     port (
         clk       : in    std_logic;
         reset_n   : in    std_logic;
         card_det  : in    std_logic;
+        s_clk     : in    std_logic;
+        s_data    : in    std_logic_vector(31 downto 0);
+        s_wen     : in    std_logic;
         sd_clk    : out   std_logic;
         sd_cmd    : inout std_logic;
         sd_dat    : inout std_logic_vector(3 downto 0);
@@ -241,10 +247,9 @@ architecture Behavioral of top_module is
         init_err  : out   std_logic;
         err_step  : out   std_logic_vector(3 downto 0);
         rca       : out   std_logic_vector(15 downto 0);
-        test_done : out   std_logic;
-        test_ok   : out   std_logic;
-        err_cnt   : out   std_logic_vector(15 downto 0);
-        crc_stat  : out   std_logic_vector(2 downto 0);
+        writing   : out   std_logic;
+        blk_cnt   : out   std_logic_vector(23 downto 0);
+        ovf       : out   std_logic;
         dbg_state : out   std_logic_vector(4 downto 0)
     );
     end component;
@@ -398,10 +403,12 @@ architecture Behavioral of top_module is
     signal s_sd_err_step  : std_logic_vector(3 downto 0);
     signal s_sd_rca       : std_logic_vector(15 downto 0);
     signal s_sd_state     : std_logic_vector(4 downto 0);
-    signal s_sd_test_done : std_logic;
-    signal s_sd_test_ok   : std_logic;
-    signal s_sd_err_cnt   : std_logic_vector(15 downto 0);
-    signal s_sd_crc_stat  : std_logic_vector(2 downto 0);
+    signal s_sd_writing   : std_logic;
+    signal s_sd_blk_cnt   : std_logic_vector(23 downto 0);
+    signal s_sd_ovf       : std_logic;
+    -- control.vhd'den SD kayit kolu
+    signal s_sd_word      : std_logic_vector(31 downto 0);
+    signal s_sd_wen       : std_logic;
     signal s_sd_cd        : std_logic;
     -- ILA probe'lari
     signal s_sd_p0        : std_logic_vector(31 downto 0);
@@ -786,7 +793,9 @@ begin
         sens_len                    => s_sens_len,
         sens_addr                   => s_sens_addr,
         sens_word                   => s_sens_word,
-        sens_done                   => s_sens_done
+        sens_done                   => s_sens_done,
+        sd_word                     => s_sd_word,
+        sd_wen                      => s_sd_wen
     );
 
     -- GPS: acilista UBX ayar paketi (NAV-PVT 10 Hz, PPS 1 Hz)
@@ -796,6 +805,9 @@ begin
         clk       => clk_100mhz,
         reset_n   => reset_n,
         card_det  => SD_CARD_DETECT,
+        s_clk     => clk_40mhz,
+        s_data    => s_sd_word,
+        s_wen     => s_sd_wen,
         sd_clk    => SD_CLK,
         sd_cmd    => SD_CMD,
         sd_dat    => SD_DATA,
@@ -803,23 +815,23 @@ begin
         init_err  => s_sd_init_err,
         err_step  => s_sd_err_step,
         rca       => s_sd_rca,
-        test_done => s_sd_test_done,
-        test_ok   => s_sd_test_ok,
-        err_cnt   => s_sd_err_cnt,
-        crc_stat  => s_sd_crc_stat,
+        writing   => s_sd_writing,
+        blk_cnt   => s_sd_blk_cnt,
+        ovf       => s_sd_ovf,
         dbg_state => s_sd_state
     );
     -- kart takili mi: 0 = takili
     s_sd_cd <= SD_CARD_DETECT;
 
-    -- ILA probe0 (hex okunur): EEEE H C SS
-    --   EEEE = farkli nibble sayisi, H = hata adimi,
-    --   C = CRC durumu (2 = kabul), SS = adim (hex: 0D = DONE, 0E = ERR,
-    --   0F..12 = test adimlari, 13 = test bitti)
-    s_sd_p0   <= s_sd_err_cnt & s_sd_err_step & '0' & s_sd_crc_stat
-                 & "000" & s_sd_state;
-    s_sd_p1(0) <= s_sd_test_done;
-    s_sd_p2(0) <= s_sd_test_ok;
+    -- ILA probe0 (hex okunur): BBBBBB SS
+    --   BBBBBB = karta yazilan blok sayisi (1 blok = 512 bayt)
+    --   SS = adim (hex: 0F = hazir/bekliyor, 11 = blok bekliyor,
+    --        12 = blok yaziyor, 14/15 = kayit kapaniyor, 0E = hata)
+    -- probe1 = kayit acik, probe2 = FIFO tasti (veri kaybi),
+    -- probe3 = kart algilama (0 = takili)
+    s_sd_p0   <= s_sd_blk_cnt & "000" & s_sd_state;
+    s_sd_p1(0) <= s_sd_writing;
+    s_sd_p2(0) <= s_sd_ovf;
     s_sd_p3(0) <= s_sd_cd;
 
     sd_ila_i : ila_3

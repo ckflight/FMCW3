@@ -45,7 +45,12 @@ entity control is
         sens_len                    : in  std_logic_vector(3 downto 0);
         sens_addr                   : out std_logic_vector(2 downto 0);
         sens_word                   : in  std_logic_vector(31 downto 0);
-        sens_done                   : out std_logic
+        sens_done                   : out std_logic;
+
+        -- SD kayit kolu: USB FIFO'suna yazilan her kelimenin kopyasi
+        -- (USB FIFO dolsa bile SD'ye gider)
+        sd_word                     : out std_logic_vector(31 downto 0);
+        sd_wen                      : out std_logic
     );
 end control;
 
@@ -197,7 +202,10 @@ begin
     -- soft reset FIFO'yu da temizler (eski chirp'ler yeni oturuma kalmasin)
     reset <= not reset_n or not soft_reset_n;
     
-    usb_rx_rd_en <= s_usb_rx_rd_en;    
+    usb_rx_rd_en <= s_usb_rx_rd_en;
+
+    sd_word <= s_adc_fifo_din;
+    sd_wen  <= s_adc_fifo_wr_en;    
 
     sens_addr <= std_logic_vector(to_unsigned(sens_idx, 3));
 

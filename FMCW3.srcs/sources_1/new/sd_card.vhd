@@ -1,8 +1,10 @@
 ----------------------------------------------------------------------------------
 -- sd_card.vhd : SD kart (SD modu, 4-bit)
 --   SD-1: baslatma
---   SD-2: test - TEST_SECTOR'e bilinen desen yaz (CMD24), geri oku (CMD17),
---         karsilastir -> test_done / test_ok / err_cnt
+--   SD-3: kayit - radar akisi (s_data/s_wen, 40 MHz) async FIFO'ya girer,
+--         REC_SECTOR'den itibaren CMD25 (coklu blok) ile karta yazilir.
+--         Akis IDLE_END boyunca durursa son blok doldurulur (FF), CMD12 ile
+--         kayit kapanir. Sonraki kayit kaldigi sektorden devam eder.
 --   Kart cikarilinca (card_det = 1) her sey sifirlanir, takilinca bastan.
 --
 -- Acilista karti tanir ve veri yazmaya hazir hale getirir:
@@ -24,18 +26,26 @@
 library ieee;
 use ieee.std_logic_1164.all;
 use ieee.numeric_std.all;
+-- Xilinx XPM: async FIFO (IP olusturmaya gerek yok)
+library xpm;
+use xpm.vcomponents.all;
 
 entity sd_card is
     generic (
         DIV_ID    : integer := 250;      -- 400 kHz (tanima)
         DIV_TX    : integer := 4;        -- 25 MHz (veri)
         WAIT_PWR  : integer := 25_000_000; -- kart takilinca 250 ms bekle
-        TEST_SECTOR : integer := 100       -- SD-2 test sektoru
+        REC_SECTOR  : integer := 2048;     -- kayit buradan baslar
+        IDLE_END    : integer := 50_000_000 -- akis 0.5 s durursa kapat
     );
     port (
         clk       : in    std_logic;     -- 100 MHz
         reset_n   : in    std_logic;
         card_det  : in    std_logic;     -- 0: kart takili, 1: yok
+        -- radar akisi (control.vhd'nin USB FIFO'suna yazdigi kelimeler)
+        s_clk     : in    std_logic;     -- 40 MHz
+        s_data    : in    std_logic_vector(31 downto 0);
+        s_wen     : in    std_logic;
         sd_clk    : out   std_logic;
         sd_cmd    : inout std_logic;
         sd_dat    : inout std_logic_vector(3 downto 0);
@@ -43,10 +53,9 @@ entity sd_card is
         init_err  : out   std_logic;     -- 1: baslatma basarisiz
         err_step  : out   std_logic_vector(3 downto 0); -- hata adimi
         rca       : out   std_logic_vector(15 downto 0);
-        test_done : out   std_logic;     -- SD-2: yaz + oku bitti
-        test_ok   : out   std_logic;     -- 1: okunan = yazilan
-        err_cnt   : out   std_logic_vector(15 downto 0); -- farkli nibble
-        crc_stat  : out   std_logic_vector(2 downto 0);  -- 010 = kabul
+        writing   : out   std_logic;     -- 1: CMD25 kaydi acik
+        blk_cnt   : out   std_logic_vector(23 downto 0); -- yazilan blok
+        ovf       : out   std_logic;     -- 1: FIFO tasti (veri kaybi)
         dbg_state : out   std_logic_vector(4 downto 0)  -- ILA icin
     );
 end sd_card;
@@ -81,29 +90,44 @@ architecture rtl of sd_card is
 
     -- veri hatti (DAT0..3) motoru: 512 baytlik tek blok yaz / oku
     type d_state_t is (D_IDLE, D_WSTART, D_WDATA, D_WCRC, D_WEND, D_WREL,
-                       D_WSTAT, D_WSBITS, D_WBUSY, D_RWAIT, D_RDATA,
-                       D_RCRC, D_DONE);
+                       D_WSTAT, D_WSBITS, D_WBUSY, D_DONE);
     signal d_state  : d_state_t := D_IDLE;
     signal d_go     : std_logic := '0';
-    signal d_wr     : std_logic := '0';   -- 1: yaz, 0: oku
     signal d_busy   : std_logic := '0';
     signal d_ok     : std_logic := '0';   -- zaman asimi yok
     signal d_n      : integer range 0 to 1023 := 0;   -- nibble sirasi
     signal d_k      : integer range 0 to 16 := 0;
     signal d_tmo    : integer range 0 to 8_000_000 := 0;
-    signal d_errs   : unsigned(15 downto 0) := (others => '0');
     signal d_stat   : std_logic_vector(2 downto 0) := "000";
     signal dat_oe   : std_logic := '0';
     signal dat_out  : std_logic_vector(3 downto 0) := "1111";
     type crc4_t is array (0 to 3) of std_logic_vector(15 downto 0);
     signal crc      : crc4_t := (others => (others => '0'));
+    signal w_sh     : std_logic_vector(31 downto 0) := (others => '1');
+
+    -- akis FIFO'su: 64K x 32 bit = 256 KB (7.8 MB/s'de ~33 ms tampon)
+    signal f_dout   : std_logic_vector(31 downto 0);
+    signal f_empty  : std_logic;
+    signal f_rd     : std_logic := '0';
+    signal f_cnt    : std_logic_vector(16 downto 0);
+    signal f_full   : std_logic;
+    signal f_wbusy  : std_logic;
+    signal f_rst    : std_logic;
+    signal f_wen    : std_logic;
+    signal s_ovf    : std_logic := '0';   -- s_clk alaninda, yapiskan
+
+    -- kayit
+    signal sector   : unsigned(31 downto 0) := (others => '0');
+    signal s_blk    : unsigned(23 downto 0) := (others => '0');
+    signal idle     : integer range 0 to IDLE_END := 0;
 
     -- baslatma adimlari
     type i_state_t is (I_PWR, I_CLK74, I_CMD0, I_CMD8, I_CMD55, I_ACMD41,
                        I_CMD2, I_CMD3, I_FAST, I_CMD7, I_BUSY,
                        I_CMD55B, I_ACMD6, I_DONE, I_ERR,
-                       -- SD-2 test
-                       I_T_CMD24, I_T_WR, I_T_CMD17, I_T_RD, I_T_DONE);
+                       -- SD-3 kayit
+                       I_READY, I_W_CMD25, I_W_NEXT, I_W_BLK, I_W_LAST,
+                       I_W_CMD12, I_W_BUSY);
     signal i_state  : i_state_t := I_PWR;
     signal i_wait   : integer range 0 to 100_000_000 := 0;
     signal i_tries  : integer range 0 to 4095 := 0;
@@ -136,24 +160,6 @@ architecture rtl of sd_card is
         return h & crc7(h) & '1';
     end function;
 
-    -- test deseni: n. nibble (bayt b = n/2, ust nibble once).
-    -- bayt = b'nin alt 8 biti; ikinci 256 baytta ters (adres hatasi yakalar)
-    function pat(n : integer) return std_logic_vector is
-        variable b : unsigned(8 downto 0);
-        variable v : std_logic_vector(7 downto 0);
-    begin
-        b := to_unsigned(n / 2, 9);
-        v := std_logic_vector(b(7 downto 0));
-        if b(8) = '1' then
-            v := not v;
-        end if;
-        if n mod 2 = 0 then
-            return v(7 downto 4);
-        else
-            return v(3 downto 0);
-        end if;
-    end function;
-
     -- CRC16 (x^16 + x^12 + x^5 + 1), bir bit ekle
     function crc16(c : std_logic_vector(15 downto 0); d : std_logic)
         return std_logic_vector is
@@ -172,24 +178,72 @@ begin
     sd_cmd  <= cmd_out when cmd_oe = '1' else 'Z';
     -- DAT sadece yazarken surulur (bosta pull-up ile 1)
     sd_dat  <= dat_out when dat_oe = '1' else (others => 'Z');
-    test_done <= '1' when i_state = I_T_DONE else '0';
-    test_ok   <= '1' when i_state = I_T_DONE and d_errs = 0
-                          and d_stat = "010" else '0';
-    err_cnt   <= std_logic_vector(d_errs);
-    crc_stat  <= d_stat;
+    writing <= '1' when i_state_t'pos(i_state) > i_state_t'pos(I_READY)
+               else '0';
+    blk_cnt <= std_logic_vector(s_blk);
+    ovf     <= s_ovf;
     rca       <= s_rca;
     err_step  <= s_err;
-    -- baslatma bitti (test adimlarinda da 1 kalir)
+    -- baslatma bitti (kayit adimlarinda da 1 kalir)
     init_done <= '1' when i_state = I_DONE
-                     or i_state_t'pos(i_state) >= i_state_t'pos(I_T_CMD24)
+                     or i_state_t'pos(i_state) >= i_state_t'pos(I_READY)
                      else '0';
     init_err  <= '1' when i_state = I_ERR  else '0';
-    -- adim numarasi (hex): I_PWR=00 ... I_DONE=0D, I_ERR=0E, I_T_CMD24=0F,
-    -- I_T_WR=10, I_T_CMD17=11, I_T_RD=12, I_T_DONE=13
+    -- adim numarasi (hex): I_PWR=00 ... I_DONE=0D, I_ERR=0E, I_READY=0F,
+    -- I_W_CMD25=10, I_W_NEXT=11, I_W_BLK=12, I_W_LAST=13, I_W_CMD12=14,
+    -- I_W_BUSY=15
     dbg_state <= std_logic_vector(
                      to_unsigned(i_state_t'pos(i_state), 5));
     -- kart takili (cd=0) ve reset yoksa calis
     run <= rst_s(1) and not cd_s(1);
+
+    ----------------------------------------------------------------
+    -- akis FIFO'su (40 MHz -> 100 MHz). Doluysa kelime atilir, ovf = 1.
+    ----------------------------------------------------------------
+    f_rst <= not reset_n;
+    f_wen <= s_wen and not f_wbusy;
+
+    fifo_i : xpm_fifo_async
+    generic map (
+        FIFO_MEMORY_TYPE    => "block",
+        FIFO_WRITE_DEPTH    => 65536,
+        WRITE_DATA_WIDTH    => 32,
+        READ_DATA_WIDTH     => 32,
+        READ_MODE           => "fwft",
+        FIFO_READ_LATENCY   => 0,
+        RD_DATA_COUNT_WIDTH => 17,
+        WR_DATA_COUNT_WIDTH => 17,
+        USE_ADV_FEATURES    => "0400",   -- rd_data_count
+        CDC_SYNC_STAGES     => 2
+    )
+    port map (
+        rst           => f_rst,
+        wr_clk        => s_clk,
+        wr_en         => f_wen,
+        din           => s_data,
+        full          => f_full,
+        wr_rst_busy   => f_wbusy,
+        rd_clk        => clk,
+        rd_en         => f_rd,
+        dout          => f_dout,
+        empty         => f_empty,
+        rd_data_count => f_cnt,
+        sleep         => '0',
+        injectsbiterr => '0',
+        injectdbiterr => '0'
+    );
+
+    -- tasma: dolu FIFO'ya yazma denendi (s_clk alani, reset'e kadar kalir)
+    ovfp : process(s_clk)
+    begin
+        if rising_edge(s_clk) then
+            if reset_n = '0' then
+                s_ovf <= '0';
+            elsif s_wen = '1' and f_full = '1' then
+                s_ovf <= '1';
+            end if;
+        end if;
+    end process;
 
     ----------------------------------------------------------------
     -- SD_CLK: div_max/2 clk'de bir yari periyot
@@ -313,17 +367,19 @@ begin
     end process;
 
     ----------------------------------------------------------------
-    -- veri motoru: d_go ile 512 baytlik bir blok yazar (d_wr=1) ya da
-    -- okuyup desenle karsilastirir (d_wr=0). Her nibble DAT3..0'da:
-    -- DAT3 = bit7/bit3 ... DAT0 = bit4/bit0. Her hattin kendi CRC16'si var.
-    -- Yazma: dusen kenarda surer. Okuma: komut motoru gibi dusen kenar
-    -- aninda dat_s2 (= yukselen kenardaki deger) okunur.
+    -- veri motoru: d_go ile FIFO'dan 512 bayt (128 kelime) alip bir blok
+    -- yazar. Kelime MSB once: bit31..28 ilk nibble (USB'deki bayt sirasi
+    -- ile ayni). Her nibble DAT3..0'da, her hattin kendi CRC16'si var.
+    -- d_pad = 1: FIFO biterse kalan kelimeler FFFFFFFF.
+    -- Yazma dusen kenarda; kartin CRC durumu / mesgul bilgisi dat_s2'den.
     ----------------------------------------------------------------
     dateng : process(clk)
         variable nib : std_logic_vector(3 downto 0);
         variable c   : crc4_t;
+        variable w   : std_logic_vector(31 downto 0);
     begin
         if rising_edge(clk) then
+            f_rd <= '0';
             if run = '0' then
                 d_state <= D_IDLE;
                 d_busy  <= '0';
@@ -340,12 +396,7 @@ begin
                             d_k    <= 0;
                             d_tmo  <= 0;
                             crc    <= (others => (others => '0'));
-                            if d_wr = '1' then
-                                d_state <= D_WSTART;
-                            else
-                                d_errs  <= (others => '0');
-                                d_state <= D_RWAIT;
-                            end if;
+                            d_state <= D_WSTART;
                         end if;
 
                     -- yazma: baslangic biti (4 hat 0)
@@ -356,10 +407,23 @@ begin
                             d_state <= D_WDATA;
                         end if;
 
-                    -- 1024 nibble = 512 bayt, CRC'ler ayni anda
+                    -- 1024 nibble = 512 bayt, CRC'ler ayni anda.
+                    -- Her 8 nibble'da bir FIFO'dan yeni kelime (fwft: dout
+                    -- hazir, f_rd ile bir sonrakine gecilir)
                     when D_WDATA =>
                         if fall = '1' then
-                            nib := pat(d_n);
+                            if d_n mod 8 = 0 then
+                                if f_empty = '0' then
+                                    w    := f_dout;
+                                    f_rd <= '1';
+                                else
+                                    w := (others => '1');   -- doldurma
+                                end if;
+                            else
+                                w := w_sh;
+                            end if;
+                            nib  := w(31 downto 28);
+                            w_sh <= w(27 downto 0) & "1111";
                             dat_out <= nib;
                             for i in 0 to 3 loop
                                 c(i) := crc16(crc(i), nib(i));
@@ -434,43 +498,6 @@ begin
                                 d_state <= D_DONE;      -- ~320 ms
                             else
                                 d_tmo <= d_tmo + 1;
-                            end if;
-                        end if;
-
-                    -- okuma: kartin baslangic bitini bekle (en fazla ~320 ms)
-                    when D_RWAIT =>
-                        if fall = '1' then
-                            if dat_s2(0) = '0' then
-                                d_state <= D_RDATA;
-                            elsif d_tmo = 8_000_000 then
-                                d_state <= D_DONE;      -- d_ok = 0
-                            else
-                                d_tmo <= d_tmo + 1;
-                            end if;
-                        end if;
-
-                    -- 1024 nibble oku, beklenen desenle karsilastir
-                    when D_RDATA =>
-                        if fall = '1' then
-                            if dat_s2 /= pat(d_n) then
-                                d_errs <= d_errs + 1;
-                            end if;
-                            if d_n = 1023 then
-                                d_k     <= 0;
-                                d_state <= D_RCRC;
-                            else
-                                d_n <= d_n + 1;
-                            end if;
-                        end if;
-
-                    -- 16 CRC biti + bitis biti (kontrol edilmiyor)
-                    when D_RCRC =>
-                        if fall = '1' then
-                            if d_k = 16 then
-                                d_ok    <= '1';
-                                d_state <= D_DONE;
-                            else
-                                d_k <= d_k + 1;
                             end if;
                         end if;
 
@@ -656,69 +683,88 @@ begin
                     when I_ACMD6 =>
                         if c_busy = '0' and c_go = '0' then
                             if c_ok = '1' then
-                                -- SD-2: test sektorune yaz (SDHC: arg =
-                                -- sektor numarasi)
-                                send(24, std_logic_vector(
-                                     to_unsigned(TEST_SECTOR, 32)), 48);
-                                i_state <= I_T_CMD24;
+                                sector  <= to_unsigned(REC_SECTOR, 32);
+                                s_blk   <= (others => '0');
+                                i_state <= I_READY;
                             else
                                 s_err   <= x"9";
                                 i_state <= I_ERR;
                             end if;
                         end if;
 
-                    -- CMD24 cevabi geldi -> 512 bayt deseni yaz
-                    when I_T_CMD24 =>
+                    -- kart hazir: FIFO'da bir blok (128 kelime) birikince
+                    -- coklu blok yazmayi ac (SDHC: arg = sektor numarasi)
+                    when I_READY =>
+                        if unsigned(f_cnt) >= 128 then
+                            send(25, std_logic_vector(sector), 48);
+                            i_state <= I_W_CMD25;
+                        end if;
+
+                    when I_W_CMD25 =>
                         if c_busy = '0' and c_go = '0' then
                             if c_ok = '1' then
-                                d_wr    <= '1';
-                                d_go    <= '1';
-                                i_state <= I_T_WR;
+                                idle    <= 0;
+                                i_state <= I_W_NEXT;
                             else
                                 s_err   <= x"A";
                                 i_state <= I_ERR;
                             end if;
                         end if;
 
-                    -- yazma bitti: kart 010 (kabul) demeli; sonra oku.
-                    -- Veri cevaptan hemen sonra gelebilir: okuma motoru
-                    -- komutla ayni anda baslar
-                    when I_T_WR =>
+                    -- sonraki blok: veri varsa yaz; akis IDLE_END boyunca
+                    -- durduysa kalan veriyi FF ile doldurup kapat
+                    when I_W_NEXT =>
+                        if unsigned(f_cnt) >= 128 then
+                            idle    <= 0;
+                            d_go    <= '1';
+                            i_state <= I_W_BLK;
+                        elsif idle = IDLE_END then
+                            if f_empty = '0' then
+                                d_go    <= '1';
+                                i_state <= I_W_LAST;
+                            else
+                                send(12, x"00000000", 48);
+                                i_state <= I_W_CMD12;
+                            end if;
+                        else
+                            idle <= idle + 1;
+                        end if;
+
+                    -- blok yazildi: kart 010 (kabul) demeli
+                    when I_W_BLK | I_W_LAST =>
                         if d_busy = '0' and d_go = '0' then
                             if d_ok = '1' and d_stat = "010" then
-                                send(17, std_logic_vector(
-                                     to_unsigned(TEST_SECTOR, 32)), 48);
-                                d_wr    <= '0';
-                                d_go    <= '1';
-                                i_state <= I_T_CMD17;
+                                sector <= sector + 1;
+                                s_blk  <= s_blk + 1;
+                                if i_state = I_W_LAST then
+                                    send(12, x"00000000", 48);
+                                    i_state <= I_W_CMD12;
+                                else
+                                    i_state <= I_W_NEXT;
+                                end if;
                             else
                                 s_err   <= x"B";
                                 i_state <= I_ERR;
                             end if;
                         end if;
 
-                    when I_T_CMD17 =>
+                    -- CMD12: kaydi kapat (R1b: DAT0 mesgul bitene kadar)
+                    when I_W_CMD12 =>
                         if c_busy = '0' and c_go = '0' then
                             if c_ok = '1' then
-                                i_state <= I_T_RD;
+                                i_state <= I_W_BUSY;
                             else
                                 s_err   <= x"C";
                                 i_state <= I_ERR;
                             end if;
                         end if;
 
-                    -- okuma bitti (d_errs = farkli nibble sayisi)
-                    when I_T_RD =>
-                        if d_busy = '0' and d_go = '0' then
-                            if d_ok = '1' then
-                                i_state <= I_T_DONE;
-                            else
-                                s_err   <= x"D";
-                                i_state <= I_ERR;
-                            end if;
+                    when I_W_BUSY =>
+                        if rise = '1' and dat_s2(0) = '1' then
+                            i_state <= I_READY;
                         end if;
 
-                    when I_DONE | I_ERR | I_T_DONE =>
+                    when I_DONE | I_ERR =>
                         null;
 
                 end case;
