@@ -51,6 +51,11 @@ entity top_module is
         --ext1            : out std_logic_vector(1 downto 0);
         --ext2            : out std_logic;
 
+        -- GPS (J2 header)
+        gps_rx          : in std_logic;    -- J2-11 (PIN1), GPS TX
+        gps_pps         : in std_logic;    -- J2-10 (PIN2), GPS PPS
+        gps_tx          : out std_logic;   -- J2-12 (PIN4), GPS RX
+
         -- SD Card
         SD_DATA         : inout std_logic_vector(3 downto 0);
         SD_CMD          : inout std_logic;
@@ -208,8 +213,47 @@ architecture Behavioral of top_module is
         -- 40 MHz serbest sayac (zaman damgasi icin)
         timebase                    : in std_logic_vector(63 downto 0);
 
-        stop_req                    : out std_logic
+        stop_req                    : out std_logic;
+
+        sens_avail                  : in  std_logic;
+        sens_len                    : in  std_logic_vector(3 downto 0);
+        sens_addr                   : out std_logic_vector(2 downto 0);
+        sens_word                   : in  std_logic_vector(31 downto 0);
+        sens_done                   : out std_logic
     );  
+    end component;
+
+    component gps_cfg is
+    generic (
+        CLK_HZ   : integer := 40_000_000;
+        START_MS : integer := 1500;
+        GAP_MS   : integer := 100
+    );
+    port (
+        clk      : in  std_logic;
+        reset_n  : in  std_logic;
+        gps_tx   : out std_logic;
+        cfg_done : out std_logic
+    );
+    end component;
+
+    component gps_port is
+    generic (
+        CLK_HZ : integer := 40_000_000;
+        BAUD   : integer := 115_200
+    );
+    port (
+        clk       : in  std_logic;
+        reset_n   : in  std_logic;
+        gps_rx    : in  std_logic;
+        gps_pps   : in  std_logic;
+        timebase  : in  std_logic_vector(63 downto 0);
+        pkt_avail : out std_logic;
+        pkt_len   : out std_logic_vector(3 downto 0);
+        pkt_addr  : in  std_logic_vector(2 downto 0);
+        pkt_word  : out std_logic_vector(31 downto 0);
+        pkt_done  : in  std_logic
+    );
     end component;
 
 --    component ila_0
@@ -302,6 +346,14 @@ architecture Behavioral of top_module is
     signal s_config_reset_n             : std_logic := '1';
     -- PA kapali (test): gpio bit 10
     signal s_pa_off                     : std_logic := '0';
+
+    -- gps_port <-> control sensor paketi
+    signal s_sens_avail                 : std_logic := '0';
+    signal s_sens_len                   : std_logic_vector(3 downto 0);
+    signal s_sens_addr                  : std_logic_vector(2 downto 0);
+    signal s_sens_word                  : std_logic_vector(31 downto 0);
+    signal s_sens_done                  : std_logic := '0';
+    signal s_gps_cfg_done               : std_logic := '0';
     signal s_ramp_done                  : std_logic := '0';
     signal s_ramp_configured            : std_logic := '0';
     
@@ -674,7 +726,46 @@ begin
 
         timebase                    => std_logic_vector(s_timebase),
 
-        stop_req                    => s_stop_req
+        stop_req                    => s_stop_req,
+
+        sens_avail                  => s_sens_avail,
+        sens_len                    => s_sens_len,
+        sens_addr                   => s_sens_addr,
+        sens_word                   => s_sens_word,
+        sens_done                   => s_sens_done
+    );
+
+    -- GPS: acilista UBX ayar paketi (NAV-PVT 10 Hz, PPS 1 Hz)
+    gps_cfg_i : component gps_cfg
+    generic map (
+        CLK_HZ   => 40_000_000,
+        START_MS => 1500,
+        GAP_MS   => 100
+    )
+    port map (
+        clk      => clk_40mhz,
+        reset_n  => reset_n,
+        gps_tx   => gps_tx,
+        cfg_done => s_gps_cfg_done
+    );
+
+    -- GPS: UART alici + PPS damgasi, paketleri control yazar
+    gps_i : component gps_port
+    generic map (
+        CLK_HZ => 40_000_000,
+        BAUD   => 115_200
+    )
+    port map (
+        clk       => clk_40mhz,
+        reset_n   => reset_n,
+        gps_rx    => gps_rx,
+        gps_pps   => gps_pps,
+        timebase  => std_logic_vector(s_timebase),
+        pkt_avail => s_sens_avail,
+        pkt_len   => s_sens_len,
+        pkt_addr  => s_sens_addr,
+        pkt_word  => s_sens_word,
+        pkt_done  => s_sens_done
     );
 
 --    ila_0_i : ila_0

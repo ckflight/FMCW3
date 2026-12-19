@@ -38,7 +38,14 @@ entity control is
         timebase                    : in std_logic_vector(63 downto 0);
 
         -- PC 'S' komutu: 1 saatlik darbe, config_done'i sifirlar
-        stop_req                    : out std_logic
+        stop_req                    : out std_logic;
+
+        -- sensor paketi (gps_port): trailer'dan sonra yazilir
+        sens_avail                  : in  std_logic;
+        sens_len                    : in  std_logic_vector(3 downto 0);
+        sens_addr                   : out std_logic_vector(2 downto 0);
+        sens_word                   : in  std_logic_vector(31 downto 0);
+        sens_done                   : out std_logic
     );
 end control;
 
@@ -88,6 +95,7 @@ architecture Behavioral of control is
         CTRL_WRITE_HEADER,
         CTRL_RAMP,
         CTRL_WRITE_TRAILER,
+        CTRL_WRITE_SENSOR,
         CTRL_GAP_WAIT,
         CTRL_WAIT_SOFT_RESET
     );
@@ -123,6 +131,9 @@ architecture Behavioral of control is
     -- ramp bitince trailer olarak FIFO'ya yazilir.
     signal s_chirp_time         : std_logic_vector(63 downto 0) := (others => '0');
     signal trailer_idx          : integer range 0 to 2 := 0;
+
+    -- sensor paketinde yazilan kelime
+    signal sens_idx             : integer range 0 to 7 := 0;
 
     signal s_fifo_overflow_flag : std_logic := '0';
     signal s_usb_overflow_flag  : std_logic := '0';
@@ -188,6 +199,8 @@ begin
     
     usb_rx_rd_en <= s_usb_rx_rd_en;    
 
+    sens_addr <= std_logic_vector(to_unsigned(sens_idx, 3));
+
     s_ila3_probe0       <= s_adc_fifo_din;
     s_ila3_probe1(0)    <= s_adc_fifo_wr_en;
     s_ila3_probe2(0)    <= s_adc_fifo_wr_full;
@@ -220,6 +233,7 @@ begin
             control_state <= CTRL_IDLE;
 
             s_adc_fifo_wr_en <= '0';
+            sens_done        <= '0';
             s_adc_fifo_din   <= (others => '0');
 
             --adc_oe    <= "11";
@@ -235,6 +249,7 @@ begin
         elsif rising_edge(clk) then
 
             s_adc_fifo_wr_en <= '0';
+            sens_done        <= '0';
 
             if s_adc_fifo_wr_ovf = '1' then
                 s_fifo_overflow_flag <= '1';
@@ -337,9 +352,29 @@ begin
                         s_adc_fifo_wr_en <= '1';
 
                         if trailer_idx = 2 then
-                            control_state <= CTRL_GAP_WAIT;
+                            control_state <= CTRL_WRITE_SENSOR;
+                            sens_idx      <= 0;
                         else
                             trailer_idx <= trailer_idx + 1;
+                        end if;
+                    end if;
+
+                -- Sensor paketi: gap basinda, en fazla 8 kelime.
+                -- Paket yoksa dogrudan GAP_WAIT.
+                when CTRL_WRITE_SENSOR =>
+
+                    if sens_avail = '0' then
+                        control_state <= CTRL_GAP_WAIT;
+
+                    elsif s_adc_fifo_wr_full = '0' then
+                        s_adc_fifo_din   <= sens_word;
+                        s_adc_fifo_wr_en <= '1';
+
+                        if sens_idx = to_integer(unsigned(sens_len)) - 1 then
+                            sens_done     <= '1';
+                            control_state <= CTRL_GAP_WAIT;
+                        else
+                            sens_idx <= sens_idx + 1;
                         end if;
                     end if;
 

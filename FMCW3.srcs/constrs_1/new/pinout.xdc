@@ -78,6 +78,11 @@ set_property -dict { PACKAGE_PIN J4   IOSTANDARD LVCMOS33 } [get_ports { mix_en 
 #set_property -dict { PACKAGE_PIN B5    IOSTANDARD LVCMOS33 } [get_ports { ext2[4] }];
 #set_property -dict { PACKAGE_PIN A3    IOSTANDARD LVCMOS33 } [get_ports { ext2[5] }];
 
+# GPS (J2 pin 10-12, GND pin 14): GPS kopuk olsa da hat bosta kalmasin
+set_property -dict { PACKAGE_PIN B5   IOSTANDARD LVCMOS33  PULLUP   true } [get_ports { gps_rx }];  # PIN11 <- GPS TX
+set_property -dict { PACKAGE_PIN A7   IOSTANDARD LVCMOS33  PULLDOWN true } [get_ports { gps_pps }]; # PIN10 <- GPS PPS
+set_property -dict { PACKAGE_PIN A3   IOSTANDARD LVCMOS33 } [get_ports { gps_tx }];                 # PIN12 -> GPS RX
+
 
 # SD CARD
 set_property -dict { PACKAGE_PIN N16   IOSTANDARD LVCMOS33 } [get_ports { SD_DATA[0] }];
@@ -87,3 +92,7 @@ set_property -dict { PACKAGE_PIN R15   IOSTANDARD LVCMOS33 } [get_ports { SD_DAT
 set_property -dict { PACKAGE_PIN P16   IOSTANDARD LVCMOS33 } [get_ports { SD_CMD }];
 set_property -dict { PACKAGE_PIN N14   IOSTANDARD LVCMOS33 } [get_ports { SD_CLK }];
 set_property -dict { PACKAGE_PIN H16   IOSTANDARD LVCMOS33 } [get_ports { SD_CARD_DETECT }];
+
+# Flash'tan hizli acilis (varsayilan 3 MHz x1 ~10 s)
+set_property BITSTREAM.GENERAL.COMPRESS TRUE [current_design]
+set_property BITSTREAM.CONFIG.CONFIGRATE 33 [current_design]
