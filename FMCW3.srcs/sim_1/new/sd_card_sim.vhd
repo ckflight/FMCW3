@@ -1,11 +1,15 @@
 ----------------------------------------------------------------------------------
--- sd_card_sim.vhd : sd_card (SD-1, baslatma) testbench
+-- sd_card_sim.vhd : sd_card testbench (SD-1 baslatma + SD-2 yaz/oku)
 --
 -- Basit SD kart modeli: CMD hattindan komutu okur, CRC7'yi kontrol eder,
 -- gercek kart gibi cevap verir (R1/R2/R3/R6/R7, CMD7'de DAT0 mesgul).
 -- ACMD41 ilk 3 denemede "mesgul" der, 4.'de hazir olur.
--- Beklenen: konsolda komut sirasi, sonunda "init_done=1 rca=1234".
--- Calistir: run 2 ms
+-- CMD24: DAT0..3'ten 512 bayt alir, her hattin CRC16'sini kontrol eder,
+--        "010" (kabul) + 40 saat mesgul doner, veriyi saklar.
+-- CMD17: sakladigi 512 bayti CRC16'larla geri gonderir.
+-- Beklenen: komut sirasi, "KART: blok yazildi, CRC tamam",
+--           sonunda "test_done=1 test_ok=1 err_cnt=0000 crc_stat=010".
+-- Calistir: run 1 ms
 ----------------------------------------------------------------------------------
 library ieee;
 use ieee.std_logic_1164.all;
@@ -25,11 +29,18 @@ architecture sim of sd_card_sim is
     signal init_err  : std_logic;
     signal err_step  : std_logic_vector(3 downto 0);
     signal rca       : std_logic_vector(15 downto 0);
+    signal test_done : std_logic;
+    signal test_ok   : std_logic;
+    signal err_cnt   : std_logic_vector(15 downto 0);
+    signal crc_stat  : std_logic_vector(2 downto 0);
+    signal card_det  : std_logic := '0';
 
     -- model surucu
     signal m_oe   : std_logic := '0';
     signal m_out  : std_logic := '1';
     signal m_busy : std_logic := '0';
+    signal m_doe  : std_logic := '0';
+    signal m_dout : std_logic_vector(3 downto 0) := "1111";
     signal done   : boolean := false;
 
     function crc7(d : std_logic_vector) return std_logic_vector is
@@ -45,6 +56,19 @@ architecture sim of sd_card_sim is
         end loop;
         return c;
     end function;
+
+    function crc16(c : std_logic_vector(15 downto 0); d : std_logic)
+        return std_logic_vector is
+        variable r : std_logic_vector(15 downto 0);
+    begin
+        r := c(14 downto 0) & '0';
+        if (c(15) xor d) = '1' then
+            r := r xor x"1021";
+        end if;
+        return r;
+    end function;
+
+    type mem_t is array (0 to 1023) of std_logic_vector(3 downto 0);
 
     function hex(v : std_logic_vector) return string is
         constant h : string(1 to 16) := "0123456789ABCDEF";
@@ -68,14 +92,18 @@ begin
     sd_dat <= "HHHH";
     sd_cmd <= m_out when m_oe = '1' else 'Z';
     sd_dat(0) <= '0' when m_busy = '1' else 'Z';
+    sd_dat    <= m_dout when m_doe = '1' else "ZZZZ";
 
     dut : entity work.sd_card
-    generic map (DIV_ID => 16, DIV_TX => 4, WAIT_PWR => 200)
+    generic map (DIV_ID => 16, DIV_TX => 4, WAIT_PWR => 200,
+                 TEST_SECTOR => 100)
     port map (
-        clk => clk, reset_n => reset_n,
+        clk => clk, reset_n => reset_n, card_det => card_det,
         sd_clk => sd_clk, sd_cmd => sd_cmd, sd_dat => sd_dat,
         init_done => init_done, init_err => init_err,
-        err_step => err_step, rca => rca, dbg_state => open
+        err_step => err_step, rca => rca,
+        test_done => test_done, test_ok => test_ok,
+        err_cnt => err_cnt, crc_stat => crc_stat, dbg_state => open
     );
 
     reset_n <= '1' after 100 ns;
@@ -92,6 +120,12 @@ begin
         variable resp   : std_logic_vector(135 downto 0);
         variable rlen   : integer;
         variable hdr   : std_logic_vector(39 downto 0);
+        variable mem   : mem_t;
+        type c4 is array (0 to 3) of std_logic_vector(15 downto 0);
+        variable cr    : c4;
+        variable rc    : std_logic_vector(3 downto 0);
+        variable bad   : boolean;
+        variable b8    : std_logic_vector(7 downto 0);
 
         -- dusen kenarda bit sur
         procedure send_bits(n : integer) is
@@ -165,6 +199,8 @@ begin
             r48(3, x"12340500");               -- R6: RCA=1234
         elsif idx = 7 then
             r48(7, x"00000700");
+        elsif idx = 24 or idx = 17 then
+            r48(idx, x"00000900");
         end if;
         app := (idx = 55);
 
@@ -174,6 +210,86 @@ begin
                 wait until falling_edge(sd_clk);
             end loop;
             send_bits(rlen);
+            -- CMD24: host'tan blok al
+            if idx = 24 then
+                loop
+                    wait until rising_edge(sd_clk);
+                    exit when to_x01(sd_dat(0)) = '0';
+                end loop;
+                cr := (others => (others => '0'));
+                for n in 0 to 1023 loop
+                    wait until rising_edge(sd_clk);
+                    mem(n) := to_x01(sd_dat);
+                    for i in 0 to 3 loop
+                        cr(i) := crc16(cr(i), mem(n)(i));
+                    end loop;
+                end loop;
+                bad := false;
+                for k in 15 downto 0 loop
+                    wait until rising_edge(sd_clk);
+                    rc := to_x01(sd_dat);
+                    for i in 0 to 3 loop
+                        if rc(i) /= cr(i)(k) then
+                            bad := true;
+                        end if;
+                    end loop;
+                end loop;
+                wait until rising_edge(sd_clk);      -- bitis biti
+                if bad then
+                    report "KART: blok CRC HATALI" severity error;
+                else
+                    b8 := mem(0) & mem(1);
+                    report "KART: blok yazildi, CRC tamam, ilk bayt="
+                           & hex(b8);
+                end if;
+                -- CRC durumu: 0 010 1 (DAT0), sonra 40 saat mesgul
+                wait until falling_edge(sd_clk);
+                wait until falling_edge(sd_clk);
+                for b in 0 to 4 loop
+                    wait until falling_edge(sd_clk);
+                    m_doe <= '1';
+                    case b is
+                        when 0      => m_dout <= "1110";
+                        when 1      => m_dout <= "1110";
+                        when 2      => m_dout <= "1111";
+                        when 3      => m_dout <= "1110";
+                        when others => m_dout <= "1111";
+                    end case;
+                end loop;
+                wait until falling_edge(sd_clk);
+                m_doe  <= '0';
+                m_busy <= '1';
+                for i in 1 to 40 loop
+                    wait until rising_edge(sd_clk);
+                end loop;
+                m_busy <= '0';
+            end if;
+            -- CMD17: saklanan blogu gonder
+            if idx = 17 then
+                for i in 1 to 6 loop
+                    wait until falling_edge(sd_clk);
+                end loop;
+                m_doe  <= '1';
+                m_dout <= "0000";                    -- baslangic
+                cr := (others => (others => '0'));
+                for n in 0 to 1023 loop
+                    wait until falling_edge(sd_clk);
+                    m_dout <= mem(n);
+                    for i in 0 to 3 loop
+                        cr(i) := crc16(cr(i), mem(n)(i));
+                    end loop;
+                end loop;
+                for k in 15 downto 0 loop
+                    wait until falling_edge(sd_clk);
+                    for i in 0 to 3 loop
+                        m_dout(i) <= cr(i)(k);
+                    end loop;
+                end loop;
+                wait until falling_edge(sd_clk);
+                m_dout <= "1111";
+                wait until falling_edge(sd_clk);
+                m_doe <= '0';
+            end if;
             -- CMD7 (R1b): 20 saat DAT0 dusuk
             if idx = 7 then
                 m_busy <= '1';
@@ -190,9 +306,15 @@ begin
     ----------------------------------------------------------------
     check : process
     begin
-        wait until init_done = '1' or init_err = '1' for 3 ms;
-        if init_done = '1' then
-            report "sd_card_sim bitti: init_done=1 rca=" & hex(rca);
+        wait until test_done = '1' or init_err = '1' for 3 ms;
+        if test_done = '1' then
+            report "sd_card_sim bitti: init_done=" & std_logic'image(init_done)
+                   & " rca=" & hex(rca)
+                   & " test_done=1 test_ok=" & std_logic'image(test_ok)
+                   & " err_cnt=" & hex(err_cnt)
+                   & " crc_stat=" & std_logic'image(crc_stat(2))
+                   & std_logic'image(crc_stat(1))
+                   & std_logic'image(crc_stat(0));
         elsif init_err = '1' then
             report "sd_card_sim HATA: adim=" & hex(err_step)
                 severity error;
