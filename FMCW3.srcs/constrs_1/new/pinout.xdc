@@ -83,6 +83,12 @@ set_property -dict { PACKAGE_PIN B5    IOSTANDARD LVCMOS33  PULLUP   true } [get
 set_property -dict { PACKAGE_PIN A7    IOSTANDARD LVCMOS33  PULLDOWN true } [get_ports { gps_pps }]; # PIN10 (J2-5) <- GPS PPS
 set_property -dict { PACKAGE_PIN A3    IOSTANDARD LVCMOS33 } [get_ports { gps_tx }];                # PIN12 (J2-1) -> GPS RX
 
+# IMU (ICM-20602, SPI mod 3, 5 MHz, INT yok) - 3V3: J2-13, GND: J2-14
+set_property -dict { PACKAGE_PIN A4    IOSTANDARD LVCMOS33 } [get_ports { imu_sclk }];               # PIN9 (J2-2) -> SCLK
+set_property -dict { PACKAGE_PIN A5    IOSTANDARD LVCMOS33 } [get_ports { imu_mosi }];               # PIN8 (J2-4) -> SDI
+set_property -dict { PACKAGE_PIN B7    IOSTANDARD LVCMOS33  PULLUP   true } [get_ports { imu_miso }]; # PIN7 (J2-6) <- SDO
+set_property -dict { PACKAGE_PIN A9    IOSTANDARD LVCMOS33 } [get_ports { imu_cs }];                 # PIN3 (J2-8) -> CS
+
 
 # SD CARD
 # CMD ve DAT hatlari bos kalinca 1 olmali (DAT3=0 -> kart SPI moduna gecer)

@@ -56,6 +56,12 @@ entity top_module is
         gps_pps         : in std_logic;    -- PIN10 (J2-5), GPS PPS
         gps_tx          : out std_logic;   -- PIN12 (J2-1), GPS RX
 
+        -- IMU (ICM-20602, SPI mod 3, INT yok)
+        imu_sclk        : out std_logic;   -- PIN9 (J2-2)
+        imu_mosi        : out std_logic;   -- PIN8 (J2-4) -> SDI
+        imu_miso        : in std_logic;    -- PIN7 (J2-6) <- SDO
+        imu_cs          : out std_logic;   -- PIN3 (J2-8) -> CS
+
         -- SD Card
         SD_DATA         : inout std_logic_vector(3 downto 0);
         SD_CMD          : inout std_logic;
@@ -216,8 +222,8 @@ architecture Behavioral of top_module is
         stop_req                    : out std_logic;
 
         sens_avail                  : in  std_logic;
-        sens_len                    : in  std_logic_vector(3 downto 0);
-        sens_addr                   : out std_logic_vector(2 downto 0);
+        sens_len                    : in  std_logic_vector(4 downto 0);
+        sens_addr                   : out std_logic_vector(3 downto 0);
         sens_word                   : in  std_logic_vector(31 downto 0);
         sens_done                   : out std_logic;
         sd_word                     : out std_logic_vector(31 downto 0);
@@ -329,6 +335,30 @@ architecture Behavioral of top_module is
     );
     end component;
 
+    component imu_port is
+    generic (
+        CLK_HZ  : integer := 40_000_000;
+        SPI_HZ  : integer := 5_000_000;
+        BOOT_MS : integer := 100;
+        ODR_HZ  : integer := 250
+    );
+    port (
+        clk       : in  std_logic;
+        reset_n   : in  std_logic;
+        sclk      : out std_logic;
+        mosi      : out std_logic;
+        miso      : in  std_logic;
+        cs_n      : out std_logic;
+        timebase  : in  std_logic_vector(63 downto 0);
+        pkt_avail : out std_logic;
+        pkt_len   : out std_logic_vector(4 downto 0);
+        pkt_addr  : in  std_logic_vector(3 downto 0);
+        pkt_word  : out std_logic_vector(31 downto 0);
+        pkt_done  : in  std_logic;
+        dbg       : out std_logic_vector(3 downto 0)
+    );
+    end component;
+
 --    component ila_0
 --    PORT (
 --        clk    : in std_logic;                
@@ -420,12 +450,30 @@ architecture Behavioral of top_module is
     -- PA kapali (test): gpio bit 10
     signal s_pa_off                     : std_logic := '0';
 
-    -- gps_port <-> control sensor paketi
+    -- sensor paketi: gps_port / imu_port -> secici -> control
     signal s_sens_avail                 : std_logic := '0';
-    signal s_sens_len                   : std_logic_vector(3 downto 0);
-    signal s_sens_addr                  : std_logic_vector(2 downto 0);
+    signal s_sens_len                   : std_logic_vector(4 downto 0);
+    signal s_sens_addr                  : std_logic_vector(3 downto 0);
     signal s_sens_word                  : std_logic_vector(31 downto 0);
     signal s_sens_done                  : std_logic := '0';
+    signal s_gps_avail                  : std_logic := '0';
+    signal s_gps_len                    : std_logic_vector(3 downto 0);
+    signal s_gps_word                   : std_logic_vector(31 downto 0);
+    signal s_gps_done                   : std_logic := '0';
+    signal s_imu_avail                  : std_logic := '0';
+    signal s_imu_len                    : std_logic_vector(4 downto 0);
+    signal s_imu_word                   : std_logic_vector(31 downto 0);
+    signal s_imu_done                   : std_logic := '0';
+    signal s_sens_sel                   : std_logic := '0';  -- 0 GPS, 1 IMU
+    -- IMU SPI (ILA icin mark_debug)
+    signal s_imu_sclk                   : std_logic;
+    signal s_imu_mosi                   : std_logic;
+    signal s_imu_miso                   : std_logic;
+    signal s_imu_cs                     : std_logic;
+    signal s_imu_dbg                    : std_logic_vector(3 downto 0);
+    attribute mark_debug : string;
+    attribute mark_debug of s_imu_sclk, s_imu_mosi, s_imu_miso,
+        s_imu_cs, s_imu_dbg, s_imu_avail : signal is "true";
     signal s_gps_cfg_done               : std_logic := '0';
 
     -- SD kart (SD-1: baslatma)
@@ -959,12 +1007,67 @@ begin
         gps_rx    => gps_rx,
         gps_pps   => gps_pps,
         timebase  => std_logic_vector(s_timebase),
-        pkt_avail => s_sens_avail,
-        pkt_len   => s_sens_len,
-        pkt_addr  => s_sens_addr,
-        pkt_word  => s_sens_word,
-        pkt_done  => s_sens_done
+        pkt_avail => s_gps_avail,
+        pkt_len   => s_gps_len,
+        pkt_addr  => s_sens_addr(2 downto 0),
+        pkt_word  => s_gps_word,
+        pkt_done  => s_gps_done
     );
+
+    -- IMU: ICM-20602 SPI okuyucu, 4 ornekli paketler (tip 3)
+    imu_i : component imu_port
+    generic map (
+        CLK_HZ  => 40_000_000,
+        SPI_HZ  => 5_000_000,
+        BOOT_MS => 100,
+        ODR_HZ  => 250
+    )
+    port map (
+        clk       => clk_40mhz,
+        reset_n   => reset_n,
+        sclk      => s_imu_sclk,
+        mosi      => s_imu_mosi,
+        miso      => s_imu_miso,
+        cs_n      => s_imu_cs,
+        timebase  => std_logic_vector(s_timebase),
+        pkt_avail => s_imu_avail,
+        pkt_len   => s_imu_len,
+        pkt_addr  => s_sens_addr,
+        pkt_word  => s_imu_word,
+        pkt_done  => s_imu_done,
+        dbg       => s_imu_dbg
+    );
+
+    imu_sclk   <= s_imu_sclk;
+    imu_mosi   <= s_imu_mosi;
+    imu_cs     <= s_imu_cs;
+    s_imu_miso <= imu_miso;
+
+    -- sensor secici: control bir gap'te tek paket yazar. Paket bitince
+    -- (done) sira oburune gecer; secili kaynakta paket yoksa ve
+    -- obururunde varsa ona gecilir. Paket yazilirken secili kaynak
+    -- hazir kaldigi icin secim degismez.
+    s_sens_avail <= s_imu_avail when s_sens_sel = '1' else s_gps_avail;
+    s_sens_len   <= s_imu_len when s_sens_sel = '1'
+                    else '0' & s_gps_len;
+    s_sens_word  <= s_imu_word when s_sens_sel = '1' else s_gps_word;
+    s_gps_done   <= s_sens_done and not s_sens_sel;
+    s_imu_done   <= s_sens_done and s_sens_sel;
+
+    process(clk_40mhz)
+    begin
+        if rising_edge(clk_40mhz) then
+            if s_sens_done = '1' then
+                s_sens_sel <= not s_sens_sel;
+            elsif s_sens_sel = '0' and s_gps_avail = '0'
+                  and s_imu_avail = '1' then
+                s_sens_sel <= '1';
+            elsif s_sens_sel = '1' and s_imu_avail = '0'
+                  and s_gps_avail = '1' then
+                s_sens_sel <= '0';
+            end if;
+        end if;
+    end process;
 
 --    ila_0_i : ila_0
 --    port map (

@@ -34,6 +34,9 @@ architecture sim of gps_sim is
     signal s_avail  : std_logic;
     signal s_len    : std_logic_vector(3 downto 0);
     signal s_addr   : std_logic_vector(2 downto 0);
+    -- control 16 kelimelik arayuz (imu_port ile ayni)
+    signal s_len5   : std_logic_vector(4 downto 0);
+    signal s_addr4  : std_logic_vector(3 downto 0);
     signal s_word   : std_logic_vector(31 downto 0);
     signal s_done   : std_logic;
     signal n_pkt    : integer := 0;
@@ -49,6 +52,10 @@ architecture sim of gps_sim is
     signal tx_wr_data               : std_logic_vector(7 downto 0);
 
 begin
+
+    s_len5 <= '0' & s_len;
+    s_addr <= s_addr4(2 downto 0);
+
 
     clk <= not clk after 12.5 ns;
 
@@ -112,8 +119,8 @@ begin
         timebase                   => std_logic_vector(timebase),
         stop_req                   => stop_r,
         sens_avail                 => s_avail,
-        sens_len                   => s_len,
-        sens_addr                  => s_addr,
+        sens_len                   => s_len5,
+        sens_addr                  => s_addr4,
         sens_word                  => s_word,
         sens_done                  => s_done
     );

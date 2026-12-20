@@ -67,7 +67,7 @@ begin
         timebase                   => (others => '0'),
         stop_req                   => open,
         sens_avail                 => '0',
-        sens_len                   => x"0",
+        sens_len                   => "00000",
         sens_addr                  => open,
         sens_word                  => (others => '0'),
         sens_done                  => open,

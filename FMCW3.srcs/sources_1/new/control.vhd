@@ -42,8 +42,8 @@ entity control is
 
         -- sensor paketi (gps_port): trailer'dan sonra yazilir
         sens_avail                  : in  std_logic;
-        sens_len                    : in  std_logic_vector(3 downto 0);
-        sens_addr                   : out std_logic_vector(2 downto 0);
+        sens_len                    : in  std_logic_vector(4 downto 0);
+        sens_addr                   : out std_logic_vector(3 downto 0);
         sens_word                   : in  std_logic_vector(31 downto 0);
         sens_done                   : out std_logic;
 
@@ -148,7 +148,7 @@ architecture Behavioral of control is
     signal s_last_sample        : std_logic_vector(31 downto 0) := (others => '0');
 
     -- sensor paketinde yazilan kelime
-    signal sens_idx             : integer range 0 to 7 := 0;
+    signal sens_idx             : integer range 0 to 15 := 0;
 
     signal s_fifo_overflow_flag : std_logic := '0';
     signal s_usb_overflow_flag  : std_logic := '0';
@@ -217,7 +217,7 @@ begin
     sd_word <= s_adc_fifo_din;
     sd_wen  <= s_adc_fifo_wr_en;    
 
-    sens_addr <= std_logic_vector(to_unsigned(sens_idx, 3));
+    sens_addr <= std_logic_vector(to_unsigned(sens_idx, 4));
 
     s_ila3_probe0       <= s_adc_fifo_din;
     s_ila3_probe1(0)    <= s_adc_fifo_wr_en;
@@ -402,7 +402,7 @@ begin
                         end if;
                     end if;
 
-                -- Sensor paketi: gap basinda, en fazla 8 kelime.
+                -- Sensor paketi: gap basinda, en fazla 16 kelime.
                 -- Paket yoksa dogrudan GAP_WAIT.
                 when CTRL_WRITE_SENSOR =>
 
