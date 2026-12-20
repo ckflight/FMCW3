@@ -222,7 +222,8 @@ architecture Behavioral of top_module is
         sens_done                   : out std_logic;
         sd_word                     : out std_logic_vector(31 downto 0);
         sd_wen                      : out std_logic;
-        sd_mode                     : in  std_logic
+        sd_mode                     : in  std_logic;
+        num_samples                 : in  std_logic_vector(15 downto 0)
     );  
     end component;
 
@@ -859,7 +860,9 @@ begin
         sens_done                   => s_sens_done,
         sd_word                     => s_sd_word,
         sd_wen                      => s_sd_wen,
-        sd_mode                     => s_sd_mode
+        sd_mode                     => s_sd_mode,
+        -- paketin NUM_SAMPLES alani (bayt 9-10): chirp boyu sabit
+        num_samples                 => s_cfg_used(119 downto 104)
     );
 
     -- GPS: acilista UBX ayar paketi (NAV-PVT 10 Hz, PPS 1 Hz)
@@ -891,8 +894,8 @@ begin
 
     -- SD-4: acilista 30 s USB bekle; gelmezse karttaki ayarla SD modu
     sd_boot_i : component sd_boot
-    generic map(
-        BOOT_WAIT => 1_200_000_000 -- 30 s @ 40 MHz
+    generic map (
+        BOOT_WAIT => 1_200_000_000     -- 30 s @ 40 MHz
     )
     port map (
         clk        => clk_40mhz,

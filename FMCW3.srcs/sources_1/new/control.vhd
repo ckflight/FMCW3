@@ -52,7 +52,11 @@ entity control is
         sd_word                     : out std_logic_vector(31 downto 0);
         sd_wen                      : out std_logic;
         -- SD modu (USB yok): USB FIFO'su okunup atilir, akis durmaz
-        sd_mode                     : in  std_logic := '0'
+        sd_mode                     : in  std_logic := '0';
+        -- chirp basina ornek sayisi (config paketi NUM_SAMPLES).
+        -- Her chirp tam bu kadar ornek olur; 0 = sinirsiz (eski)
+        num_samples                 : in  std_logic_vector(15 downto 0)
+                                      := (others => '0')
     );
 end control;
 
@@ -101,6 +105,7 @@ architecture Behavioral of control is
         CTRL_IGNORE_FIRST_RAMP,
         CTRL_WRITE_HEADER,
         CTRL_RAMP,
+        CTRL_PAD,
         CTRL_WRITE_TRAILER,
         CTRL_WRITE_SENSOR,
         CTRL_GAP_WAIT,
@@ -138,6 +143,9 @@ architecture Behavioral of control is
     -- ramp bitince trailer olarak FIFO'ya yazilir.
     signal s_chirp_time         : std_logic_vector(63 downto 0) := (others => '0');
     signal trailer_idx          : integer range 0 to 2 := 0;
+    -- chirp'te yazilan ornek sayisi ve son ornek (eksikse tekrarlanir)
+    signal s_ns_cnt             : unsigned(15 downto 0) := (others => '0');
+    signal s_last_sample        : std_logic_vector(31 downto 0) := (others => '0');
 
     -- sensor paketinde yazilan kelime
     signal sens_idx             : integer range 0 to 7 := 0;
@@ -304,6 +312,7 @@ begin
                     if s_adc_fifo_wr_full = '0' then
                         s_adc_fifo_din <= x"C8C8C8C8";                         
                         s_adc_fifo_wr_en <= '1';       
+                        s_ns_cnt <= (others => '0');
                         
                         pa_en    <= '1';
                         control_state <= CTRL_RAMP;                                                                                
@@ -323,27 +332,51 @@ begin
                 
                     -- ramp is finished, gap started: write trailer
                     if muxout = '1' then                
-                        control_state <= CTRL_WRITE_TRAILER;
                         trailer_idx   <= 0;
                         adc_test_counter_a := (others => '0');-- channel a
                         adc_test_counter_b := (others => '0');-- channel b                       
+                        -- valid fazi ramp basina denk geldiyse bir ornek
+                        -- kacmis olabilir: eksigi PAD tamamlar
+                        if num_samples /= x"0000" and
+                           s_ns_cnt < unsigned(num_samples) then
+                            control_state <= CTRL_PAD;
+                        else
+                            control_state <= CTRL_WRITE_TRAILER;
+                        end if;
                 
                     -- sample ADC data when valid during ramp
-                    elsif adc_valid = '1' then                
+                    -- (NUM_SAMPLES dolduysa fazlasi yazilmaz)
+                    elsif adc_valid = '1' and (num_samples = x"0000" or
+                          s_ns_cnt < unsigned(num_samples)) then
                         if s_adc_fifo_wr_full = '0' then      
                             
                             if send_data_type = '1' then                                                          
                                 s_adc_fifo_din   <= adc_data_a & adc_data_b;
+                                s_last_sample    <= adc_data_a & adc_data_b;
                             else
                                 s_adc_fifo_din <= std_logic_vector(adc_test_counter_a) & std_logic_vector(adc_test_counter_b);
+                                s_last_sample  <= std_logic_vector(adc_test_counter_a) & std_logic_vector(adc_test_counter_b);
                                 adc_test_counter_a := adc_test_counter_a + 1;
                                 adc_test_counter_b := adc_test_counter_b + 1;
                             end if;
                                                    
                             s_adc_fifo_wr_en <= '1';                
+                            s_ns_cnt <= s_ns_cnt + 1;
                         else                
                             s_fifo_overflow_flag <= '1';                
                         end if;                
+                    end if;
+
+                -- Eksik ornek: son ornegi tekrarla, chirp boyu sabit kalsin
+                -- (normalde 0 ya da 1 kelime, gap icinde)
+                when CTRL_PAD =>
+
+                    if s_ns_cnt >= unsigned(num_samples) then
+                        control_state <= CTRL_WRITE_TRAILER;
+                    elsif s_adc_fifo_wr_full = '0' then
+                        s_adc_fifo_din   <= s_last_sample;
+                        s_adc_fifo_wr_en <= '1';
+                        s_ns_cnt         <= s_ns_cnt + 1;
                     end if;
 
                 -- Trailer: C9C9C9C9, zaman (ust 32), zaman (alt 32).
