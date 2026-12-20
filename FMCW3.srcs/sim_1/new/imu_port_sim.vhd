@@ -44,7 +44,7 @@ architecture sim of imu_port_sim is
 
     type exp_t is array (0 to 10) of std_logic_vector(15 downto 0);
     constant EXP : exp_t := (x"6B80", x"6B01", x"7040", x"6C00",
-                             x"1A03", x"1B00", x"1C08", x"1D03",
+                             x"1A03", x"1B18", x"1C10", x"1D03",
                              x"1903", x"3730", x"3801");
 
     -- ornek k: gx gy gz = k, k+1, k+2 ; ax ay az = -k, 1000, 8192
@@ -226,7 +226,8 @@ begin
             get(p);
             k := to_integer(signed(p(4)(31 downto 16)));
             t := unsigned(p(2)) & unsigned(p(3));
-            if p(0) /= x"CACACACA" or p(1) /= x"03000130" then
+            -- bayrak D8: olcek gecerli, ivme 8 g, gyro 2000 dps
+            if p(0) /= x"CACACACA" or p(1) /= x"03D80130" then
                 report "HATA: baslik " & to_hstring(p(1)) severity error;
                 errs := errs + 1;
             end if;

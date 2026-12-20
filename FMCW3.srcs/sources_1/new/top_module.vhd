@@ -359,6 +359,23 @@ architecture Behavioral of top_module is
     );
     end component;
 
+    component xadc_port is
+    generic (
+        CLK_HZ  : integer := 40_000_000;
+        RATE_HZ : integer := 1
+    );
+    port (
+        clk       : in  std_logic;
+        reset_n   : in  std_logic;
+        timebase  : in  std_logic_vector(63 downto 0);
+        pkt_avail : out std_logic;
+        pkt_len   : out std_logic_vector(4 downto 0);
+        pkt_addr  : in  std_logic_vector(3 downto 0);
+        pkt_word  : out std_logic_vector(31 downto 0);
+        pkt_done  : in  std_logic
+    );
+    end component;
+
 --    component ila_0
 --    PORT (
 --        clk    : in std_logic;                
@@ -450,7 +467,7 @@ architecture Behavioral of top_module is
     -- PA kapali (test): gpio bit 10
     signal s_pa_off                     : std_logic := '0';
 
-    -- sensor paketi: gps_port / imu_port -> secici -> control
+    -- sensor paketi: gps_port / imu_port / xadc_port -> secici -> control
     signal s_sens_avail                 : std_logic := '0';
     signal s_sens_len                   : std_logic_vector(4 downto 0);
     signal s_sens_addr                  : std_logic_vector(3 downto 0);
@@ -464,7 +481,13 @@ architecture Behavioral of top_module is
     signal s_imu_len                    : std_logic_vector(4 downto 0);
     signal s_imu_word                   : std_logic_vector(31 downto 0);
     signal s_imu_done                   : std_logic := '0';
-    signal s_sens_sel                   : std_logic := '0';  -- 0 GPS, 1 IMU
+    signal s_sys_avail                  : std_logic := '0';
+    signal s_sys_len                    : std_logic_vector(4 downto 0);
+    signal s_sys_word                   : std_logic_vector(31 downto 0);
+    signal s_sys_done                   : std_logic := '0';
+    -- secili kaynak: 0 GPS, 1 IMU, 2 XADC
+    signal s_sens_sel                   : integer range 0 to 2 := 0;
+    signal s_src_avail                  : std_logic_vector(2 downto 0);
     -- IMU SPI (ILA icin mark_debug)
     signal s_imu_sclk                   : std_logic;
     signal s_imu_mosi                   : std_logic;
@@ -1043,28 +1066,55 @@ begin
     imu_cs     <= s_imu_cs;
     s_imu_miso <= imu_miso;
 
-    -- sensor secici: control bir gap'te tek paket yazar. Paket bitince
-    -- (done) sira oburune gecer; secili kaynakta paket yoksa ve
-    -- obururunde varsa ona gecilir. Paket yazilirken secili kaynak
-    -- hazir kaldigi icin secim degismez.
-    s_sens_avail <= s_imu_avail when s_sens_sel = '1' else s_gps_avail;
-    s_sens_len   <= s_imu_len when s_sens_sel = '1'
-                    else '0' & s_gps_len;
-    s_sens_word  <= s_imu_word when s_sens_sel = '1' else s_gps_word;
-    s_gps_done   <= s_sens_done and not s_sens_sel;
-    s_imu_done   <= s_sens_done and s_sens_sel;
+    -- FPGA sicakligi + besleme gerilimleri, 1 Hz paket (tip 4)
+    xadc_i : component xadc_port
+    generic map (
+        CLK_HZ  => 40_000_000,
+        RATE_HZ => 1
+    )
+    port map (
+        clk       => clk_40mhz,
+        reset_n   => reset_n,
+        timebase  => std_logic_vector(s_timebase),
+        pkt_avail => s_sys_avail,
+        pkt_len   => s_sys_len,
+        pkt_addr  => s_sens_addr,
+        pkt_word  => s_sys_word,
+        pkt_done  => s_sys_done
+    );
+
+    -- sensor secici: control bir gap'te tek paket yazar. Sira
+    -- GPS -> IMU -> XADC. Paket bitince (done) sonraki kaynaga
+    -- gecilir; secili kaynakta paket yoksa sirayla paketi olan
+    -- ilk kaynaga gecilir. Paket yazilirken secili kaynak hazir
+    -- kaldigi icin secim degismez.
+    s_src_avail <= s_sys_avail & s_imu_avail & s_gps_avail;
+
+    with s_sens_sel select s_sens_avail <=
+        s_gps_avail when 0, s_imu_avail when 1, s_sys_avail when others;
+    with s_sens_sel select s_sens_len <=
+        '0' & s_gps_len when 0, s_imu_len when 1, s_sys_len when others;
+    with s_sens_sel select s_sens_word <=
+        s_gps_word when 0, s_imu_word when 1, s_sys_word when others;
+    s_gps_done <= s_sens_done when s_sens_sel = 0 else '0';
+    s_imu_done <= s_sens_done when s_sens_sel = 1 else '0';
+    s_sys_done <= s_sens_done when s_sens_sel = 2 else '0';
 
     process(clk_40mhz)
+        variable n1, n2 : integer range 0 to 2;
     begin
         if rising_edge(clk_40mhz) then
+            -- siradaki iki kaynak
+            n1 := (s_sens_sel + 1) mod 3;
+            n2 := (s_sens_sel + 2) mod 3;
             if s_sens_done = '1' then
-                s_sens_sel <= not s_sens_sel;
-            elsif s_sens_sel = '0' and s_gps_avail = '0'
-                  and s_imu_avail = '1' then
-                s_sens_sel <= '1';
-            elsif s_sens_sel = '1' and s_imu_avail = '0'
-                  and s_gps_avail = '1' then
-                s_sens_sel <= '0';
+                s_sens_sel <= n1;
+            elsif s_src_avail(s_sens_sel) = '0' then
+                if s_src_avail(n1) = '1' then
+                    s_sens_sel <= n1;
+                elsif s_src_avail(n2) = '1' then
+                    s_sens_sel <= n2;
+                end if;
             end if;
         end if;
     end process;

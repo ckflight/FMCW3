@@ -2,7 +2,7 @@
 -- imu_port: ICM-20602 (6 eksen) SPI okuyucu
 --
 -- SPI mod 3 (SCLK bosta 1), 5 MHz. Acilista (MicroBlaze karismaz):
---   cihaz reset, PLL saat, I2C kapali, +-250 dps, +-4 g,
+--   cihaz reset, PLL saat, I2C kapali, +-2000 dps (FPV gibi), +-8 g,
 --   DLPF ~41 Hz, 250 Hz ornekleme, data-ready durumu (latch,
 --   okununca temizlenir). WHO_AM_I (0x12) kontrol edilir.
 -- INT pini yok (4 tel): 50 us'de bir INT_STATUS (0x3A) okunur,
@@ -13,10 +13,13 @@
 --   kelime 0 : CACACACA
 --   kelime 1 : 03 | bayrak | 01 (ICM-20602) | 30 (48 bayt veri)
 --              bayrak bit0 WHO_AM_I yanlis (sensor yok),
---                     bit1 ornek dustu, bit2 DATA_RDY gelmedi
+--                     bit1 ornek dustu, bit2 DATA_RDY gelmedi,
+--                     bit4..3 gyro olcegi (FS_SEL: 250 << n dps),
+--                     bit6..5 ivme olcegi (2 << n g),
+--                     bit7 = 1: olcek bitleri gecerli
 --   kelime 2-3 : ilk ornegin zamani (40 MHz timebase)
 --   kelime 4+  : ornek basina gx gy gz ax ay az (int16, MSB once)
---                gyro 131 LSB/(deg/s), ivme 8192 LSB/g
+--                gyro 16.4 LSB/(deg/s), ivme 4096 LSB/g
 --------------------------------------------------------------------
 library ieee;
 use ieee.std_logic_1164.all;
@@ -61,6 +64,17 @@ architecture rtl of imu_port is
     constant T_STAT   : integer := CLK_HZ / 20_000;
     constant MARK     : std_logic_vector(31 downto 0) := x"CACACACA";
 
+    -- olcekler (register kodlari, pakete de yazilir)
+    -- gyro: 0 +-250, 1 +-500, 2 +-1000, 3 +-2000 dps
+    -- ivme: 0 +-2, 1 +-4, 2 +-8, 3 +-16 g
+    constant GYRO_FS  : std_logic_vector(1 downto 0) := "11";
+    constant ACC_FS   : std_logic_vector(1 downto 0) := "10";
+    constant Z3       : std_logic_vector(2 downto 0) := "000";
+    constant GYRO_REG : std_logic_vector(15 downto 0) :=
+        x"1B" & Z3 & GYRO_FS & Z3;              -- GYRO_CONFIG
+    constant ACC_REG  : std_logic_vector(15 downto 0) :=
+        x"1C" & Z3 & ACC_FS & Z3;               -- ACCEL_CONFIG
+
     -- ayar: register & deger (reset'ten sonra sirayla)
     type cfg_t is array (natural range <>) of std_logic_vector(15 downto 0);
     constant CFG : cfg_t := (
@@ -68,8 +82,8 @@ architecture rtl of imu_port is
         x"7040",    -- I2C_IF: I2C kapali (sadece SPI)
         x"6C00",    -- PWR_MGMT_2: ivme + gyro acik
         x"1A03",    -- CONFIG: gyro DLPF ~41 Hz
-        x"1B00",    -- GYRO_CONFIG: +-250 dps
-        x"1C08",    -- ACCEL_CONFIG: +-4 g
+        GYRO_REG,   -- GYRO_CONFIG: +-2000 dps
+        ACC_REG,    -- ACCEL_CONFIG: +-8 g
         x"1D03",    -- ACCEL_CONFIG2: ivme DLPF ~45 Hz
         x"1903",    -- SMPLRT_DIV: 1 kHz / (1+3) = 250 Hz
         x"3730",    -- INT_PIN_CFG: latch, herhangi bir okumada
@@ -339,8 +353,8 @@ begin
                                 fill(0) <= MARK;
                                 fill(2) <= t_samp(63 downto 32);
                                 fill(3) <= t_samp(31 downto 0);
-                                f_flags <= "00000" & polled & dropped
-                                           & who_bad;
+                                f_flags <= '1' & ACC_FS & GYRO_FS
+                                           & polled & dropped & who_bad;
                             end if;
                             w := 4 + nfill * 3;
                             fill(w)     <= rx(9) & rx(10) & rx(11)
