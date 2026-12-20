@@ -221,17 +221,20 @@ architecture Behavioral of top_module is
         sens_word                   : in  std_logic_vector(31 downto 0);
         sens_done                   : out std_logic;
         sd_word                     : out std_logic_vector(31 downto 0);
-        sd_wen                      : out std_logic
+        sd_wen                      : out std_logic;
+        sd_mode                     : in  std_logic
     );  
     end component;
 
     component sd_card is
     generic (
-        DIV_ID      : integer := 250;
-        DIV_TX      : integer := 4;
-        WAIT_PWR    : integer := 25_000_000;
-        REC_SECTOR  : integer := 2048;
-        IDLE_END    : integer := 50_000_000
+        DIV_ID     : integer := 250;
+        DIV_TX     : integer := 4;
+        WAIT_PWR   : integer := 25_000_000;
+        CFG_SECTOR : integer := 2040;
+        REC_SECTOR : integer := 2048;
+        SEG_BLOCKS : integer := 32768;
+        IDLE_END   : integer := 50_000_000
     );
     port (
         clk       : in    std_logic;
@@ -240,17 +243,44 @@ architecture Behavioral of top_module is
         s_clk     : in    std_logic;
         s_data    : in    std_logic_vector(31 downto 0);
         s_wen     : in    std_logic;
+        sd_mode   : in    std_logic;
+        rec_new_t : in    std_logic;
+        cfg_used  : in    std_logic_vector(191 downto 0);
+        cfg_valid : out   std_logic;
+        cfg_pkt   : out   std_logic_vector(191 downto 0);
+        cfg_flags : out   std_logic_vector(7 downto 0);
         sd_clk    : out   std_logic;
         sd_cmd    : inout std_logic;
         sd_dat    : inout std_logic_vector(3 downto 0);
-        init_done : out   std_logic;
         init_err  : out   std_logic;
         err_step  : out   std_logic_vector(3 downto 0);
-        rca       : out   std_logic_vector(15 downto 0);
         writing   : out   std_logic;
         blk_cnt   : out   std_logic_vector(23 downto 0);
         ovf       : out   std_logic;
         dbg_state : out   std_logic_vector(4 downto 0)
+    );
+    end component;
+
+    component sd_boot is
+    generic (
+        BOOT_WAIT : integer := 200_000_000;
+        SEC_TICKS : integer := 40_000_000;
+        PPS_MAX   : integer := 600
+    );
+    port (
+        clk        : in  std_logic;
+        reset_n    : in  std_logic;
+        usb_empty  : in  std_logic;
+        cfg_valid  : in  std_logic;
+        cfg_pkt    : in  std_logic_vector(191 downto 0);
+        cfg_flags  : in  std_logic_vector(7 downto 0);
+        pps        : in  std_logic;
+        sd_mode    : out std_logic;
+        src_active : out std_logic;
+        src_empty  : out std_logic;
+        src_data   : out std_logic_vector(7 downto 0);
+        src_rd_en  : in  std_logic;
+        dbg        : out std_logic_vector(2 downto 0)
     );
     end component;
 
@@ -398,10 +428,23 @@ architecture Behavioral of top_module is
     signal s_gps_cfg_done               : std_logic := '0';
 
     -- SD kart (SD-1: baslatma)
-    signal s_sd_init_done : std_logic;
     signal s_sd_init_err  : std_logic;
     signal s_sd_err_step  : std_logic_vector(3 downto 0);
-    signal s_sd_rca       : std_logic_vector(15 downto 0);
+    -- SD-4: mod secimi ve karttaki ayar
+    signal s_sd_mode      : std_logic;
+    signal s_sd_src_act   : std_logic;
+    signal s_sd_src_empty : std_logic;
+    signal s_sd_src_data  : std_logic_vector(7 downto 0);
+    signal s_sd_boot_dbg  : std_logic_vector(2 downto 0);
+    signal s_sd_cfg_valid : std_logic;
+    signal s_sd_cfg_pkt   : std_logic_vector(191 downto 0);
+    signal s_sd_cfg_flags : std_logic_vector(7 downto 0);
+    -- config modulunun okudugu son 24 bayt (USB ya da kart): kayit basligi
+    signal s_cfg_cap      : std_logic_vector(191 downto 0) := (others => '0');
+    signal s_cfg_used     : std_logic_vector(191 downto 0) := (others => '0');
+    signal s_cfg_rd_d     : std_logic := '0';
+    signal s_cfg_done_d   : std_logic := '0';
+    signal s_rec_new_t    : std_logic := '0';
     signal s_sd_state     : std_logic_vector(4 downto 0);
     signal s_sd_writing   : std_logic;
     signal s_sd_blk_cnt   : std_logic_vector(23 downto 0);
@@ -409,7 +452,6 @@ architecture Behavioral of top_module is
     -- control.vhd'den SD kayit kolu
     signal s_sd_word      : std_logic_vector(31 downto 0);
     signal s_sd_wen       : std_logic;
-    signal s_sd_cd        : std_logic;
     -- ILA probe'lari
     signal s_sd_p0        : std_logic_vector(31 downto 0);
     signal s_sd_p1        : std_logic_vector(0 downto 0);
@@ -568,13 +610,34 @@ begin
 --    s_ila2_probe6(0)    <= s_ramp_configured;
 --    s_ila2_probe7(0)    <= s_config_done; ---- CHECK THIS if byte_counter = PACKET_SIZE-1 then might be the reason
     
-    s_config_usb_rx_rd_data     <= s_usb_rx_fifo_dout;
+    -- config modulu paketi USB'den ya da (SD modunda) sd_boot'tan alir
+    s_config_usb_rx_rd_data     <= s_sd_src_data when s_sd_src_act = '1' else s_usb_rx_fifo_dout;
     s_control_usb_rx_rd_data    <= s_usb_rx_fifo_dout;
     
-    s_config_usb_rx_rd_empty    <= s_usb_rx_fifo_empty when s_config_done = '0' else '1';
+    s_config_usb_rx_rd_empty    <= s_sd_src_empty when s_sd_src_act = '1' else
+                                   s_usb_rx_fifo_empty when s_config_done = '0' else '1';
     s_control_usb_rx_rd_empty   <= s_usb_rx_fifo_empty when s_config_done = '1' else '1';
 
-    s_usb_rx_fifo_rd_en         <= s_config_usb_rx_rd_en when s_config_done = '0' else s_control_usb_rx_rd_en;
+    s_usb_rx_fifo_rd_en         <= s_control_usb_rx_rd_en when s_config_done = '1' else
+                                   s_config_usb_rx_rd_en and not s_sd_src_act;
+
+    -- kayit basligi icin paketi yakala: config'in okudugu her bayt
+    -- (rd_en'den bir saat sonra gecerli) kaydirilir; config_done
+    -- yukselince son 24 bayt pakettir. rec_new_t: sd_card'a "yeni ayar".
+    process(clk_40mhz)
+    begin
+        if rising_edge(clk_40mhz) then
+            s_cfg_rd_d   <= s_config_usb_rx_rd_en;
+            s_cfg_done_d <= s_config_done;
+            if s_cfg_rd_d = '1' then
+                s_cfg_cap <= s_cfg_cap(183 downto 0) & s_config_usb_rx_rd_data;
+            end if;
+            if s_config_done = '1' and s_cfg_done_d = '0' then
+                s_cfg_used  <= s_cfg_cap;
+                s_rec_new_t <= not s_rec_new_t;
+            end if;
+        end if;
+    end process;
         
     -- Component instantiation
     clk_wiz_0_inst : clk_wiz_0
@@ -795,7 +858,8 @@ begin
         sens_word                   => s_sens_word,
         sens_done                   => s_sens_done,
         sd_word                     => s_sd_word,
-        sd_wen                      => s_sd_wen
+        sd_wen                      => s_sd_wen,
+        sd_mode                     => s_sd_mode
     );
 
     -- GPS: acilista UBX ayar paketi (NAV-PVT 10 Hz, PPS 1 Hz)
@@ -808,31 +872,55 @@ begin
         s_clk     => clk_40mhz,
         s_data    => s_sd_word,
         s_wen     => s_sd_wen,
+        sd_mode   => s_sd_mode,
+        rec_new_t => s_rec_new_t,
+        cfg_used  => s_cfg_used,
+        cfg_valid => s_sd_cfg_valid,
+        cfg_pkt   => s_sd_cfg_pkt,
+        cfg_flags => s_sd_cfg_flags,
         sd_clk    => SD_CLK,
         sd_cmd    => SD_CMD,
         sd_dat    => SD_DATA,
-        init_done => s_sd_init_done,
         init_err  => s_sd_init_err,
         err_step  => s_sd_err_step,
-        rca       => s_sd_rca,
         writing   => s_sd_writing,
         blk_cnt   => s_sd_blk_cnt,
         ovf       => s_sd_ovf,
         dbg_state => s_sd_state
     );
-    -- kart takili mi: 0 = takili
-    s_sd_cd <= SD_CARD_DETECT;
+
+    -- SD-4: acilista 30 s USB bekle; gelmezse karttaki ayarla SD modu
+    sd_boot_i : component sd_boot
+    generic map(
+        BOOT_WAIT => 1_200_000_000 -- 30 s @ 40 MHz
+    )
+    port map (
+        clk        => clk_40mhz,
+        reset_n    => reset_n,
+        usb_empty  => s_usb_rx_fifo_empty,
+        cfg_valid  => s_sd_cfg_valid,
+        cfg_pkt    => s_sd_cfg_pkt,
+        cfg_flags  => s_sd_cfg_flags,
+        pps        => gps_pps,
+        sd_mode    => s_sd_mode,
+        src_active => s_sd_src_act,
+        src_empty  => s_sd_src_empty,
+        src_data   => s_sd_src_data,
+        src_rd_en  => s_config_usb_rx_rd_en,
+        dbg        => s_sd_boot_dbg
+    );
 
     -- ILA probe0 (hex okunur): BBBBBB SS
     --   BBBBBB = karta yazilan blok sayisi (1 blok = 512 bayt)
-    --   SS = adim (hex: 0F = hazir/bekliyor, 11 = blok bekliyor,
-    --        12 = blok yaziyor, 14/15 = kayit kapaniyor, 0E = hata)
+    --   SS = sd_card adimi (hex): 0D hata, 0E/0F ayar okunuyor,
+    --        10-12 segment taramasi, 13 hazir, 15 blok bekliyor,
+    --        16 baslik, 17 veri blogu, 18/19 son blok + END, 1A/1B kapanis
     -- probe1 = kayit acik, probe2 = FIFO tasti (veri kaybi),
-    -- probe3 = kart algilama (0 = takili)
+    -- probe3 = SD modu (1: USB yok, karttaki ayarla calisiyor)
     s_sd_p0   <= s_sd_blk_cnt & "000" & s_sd_state;
     s_sd_p1(0) <= s_sd_writing;
     s_sd_p2(0) <= s_sd_ovf;
-    s_sd_p3(0) <= s_sd_cd;
+    s_sd_p3(0) <= s_sd_mode;
 
     sd_ila_i : ila_3
     port map (

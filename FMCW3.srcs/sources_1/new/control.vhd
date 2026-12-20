@@ -50,7 +50,9 @@ entity control is
         -- SD kayit kolu: USB FIFO'suna yazilan her kelimenin kopyasi
         -- (USB FIFO dolsa bile SD'ye gider)
         sd_word                     : out std_logic_vector(31 downto 0);
-        sd_wen                      : out std_logic
+        sd_wen                      : out std_logic;
+        -- SD modu (USB yok): USB FIFO'su okunup atilir, akis durmaz
+        sd_mode                     : in  std_logic := '0'
     );
 end control;
 
@@ -474,6 +476,10 @@ begin
                     if usb_rx_rd_empty = '0' then
                         s_usb_rx_rd_en <= '1';
                         tx_state     <= TX_WAIT_CMD1;
+                    elsif sd_mode = '1' and s_adc_fifo_rd_empty = '0' then
+                        -- SD modu: USB'ye gidecek kelimeyi at (kopyasi
+                        -- zaten SD'ye gitti), FIFO dolup akisi durdurmasin
+                        s_adc_fifo_rd_en <= '1';
                     end if;
                 
                 -- first byte read needs extra clock cycle
@@ -489,16 +495,21 @@ begin
                     -- 'C': akisi baslat. 'S': dur istegi (akis bitene
                     -- kadar kalan veri gonderilmeye devam eder).
                     -- Akis surerken diger byte'lar yok sayilir.
+                    -- 'S' akis yokken de gecerli: SD modunda PC baglaninca
+                    -- ya da onceki ayarla bekleyen FPGA'ya yeni paket
+                    -- gelince config modulu sifirlanir.
                     if usb_rx_rd_data = x"43" then   -- ASCII 'C'
                         s_streaming <= '1';
                         tx_state    <= TX_READ_ADC_FIFO;
-                    elsif s_streaming = '1' then
+                    else
                         if usb_rx_rd_data = x"53" then  -- ASCII 'S'
                             stop_req <= '1';
                         end if;
-                        tx_state <= TX_READ_ADC_FIFO;
-                    else
-                        tx_state <= TX_IDLE;
+                        if s_streaming = '1' then
+                            tx_state <= TX_READ_ADC_FIFO;
+                        else
+                            tx_state <= TX_IDLE;
+                        end if;
                     end if;
 
                 
